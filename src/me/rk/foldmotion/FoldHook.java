@@ -142,6 +142,7 @@ public class FoldHook implements IXposedHookLoadPackage {
 
     private static volatile long sRecentsSettleUntilNs = 0L;
     private static volatile long sLastWidgetNs = 0L;
+    private static volatile long sLastFivIconNs = 0L;
     private static volatile long sLastCreateHomeNs = 0L;
     private static volatile long sLastFlatHoldNs = 0L;
     private static volatile boolean sGestureTargetIsHome = true;
@@ -303,6 +304,20 @@ public class FoldHook implements IXposedHookLoadPackage {
                     long nowNs = System.nanoTime();
                     sLastWidgetNs = 0L;
                     sLastCreateHomeNs = 0L;
+                    boolean isWidgetOrig = false;
+                    if (fMOriginalIcon != null) {
+                        try {
+                            Object orig = fMOriginalIcon.get(param.thisObject);
+                            if (orig != null && orig.getClass().getName().contains("Widget")) {
+                                isWidgetOrig = true;
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                    if (isWidgetOrig) {
+                        sLastFivIconNs = 0L;
+                    } else {
+                        sLastFivIconNs = nowNs;
+                    }
                     if (!isOpen) {
                         if (!sFivCloseRamping && (nowNs - sLastFlatHoldNs) < 450_000_000L && p > 0.12f) {
                             sFivCloseRamping = true;
@@ -562,7 +577,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                             sIconCloseRamping = false;
                         }
                         if (Math.abs(iw - ih) > Math.max(8, Math.min(iw, ih) / 10)
-                                || Math.max(iw, ih) > Math.round(sw * 0.28f)) {
+                                || (!isOpen && (nowNs - sLastFivIconNs) > 350_000_000L)) {
                             float uW = Math.max(0f, Math.min(1f, (p - 0.38f) / 0.24f));
                             weight *= uW * uW * (3f - 2f * uW);
                         }
@@ -953,7 +968,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                 }
             });
 
-            XposedBridge.log(TAG + ": Hooked v1.0.1 SmoothCore + RustFrame"
+            XposedBridge.log(TAG + ": Hooked v1.0.2 SmoothCore + RustFrame"
                     + (fMSurface == null ? " [WARN: mSurface=null]" : ""));
             Handler h = getMainHandler();
             if (h != null) {
