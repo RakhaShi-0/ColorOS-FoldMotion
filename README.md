@@ -1,4 +1,4 @@
-# FoldMotion (v1.0.0)
+# FoldMotion
 
 Suction trapezoid, 3D tilt, and curved paper transition physics LSPosed module for **ColorOS 16 System Launcher** (`com.android.launcher`).
 
@@ -18,7 +18,7 @@ Suction trapezoid, 3D tilt, and curved paper transition physics LSPosed module f
 
 ## Installation
 
-1. Install `FoldMotion_v1.0.0.apk`.
+1. Install `FoldMotion_vXXX.apk`.
 2. Open **LSPosed Manager** → **Modules** → enable **FoldMotion**.
 3. Ensure **System Launcher** (`com.android.launcher`) is checked in module scope.
 4. Reboot or restart System Launcher (or use the **Restart Launcher** button inside FoldMotion).
