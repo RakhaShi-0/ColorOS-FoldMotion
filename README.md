@@ -1,5 +1,7 @@
 # ColorOS-FoldMotion
 
+![FoldMotion](banner.png)
+
 ## What it does
 
 Stock ColorOS / OxygenOS / realme UI launcher opens and closes apps with a flat, plain rectangle scale. **FoldMotion** replaces that with a curved trapezoid suction effect and 3D tilt, pulling the app window into and out of its home screen icon.
