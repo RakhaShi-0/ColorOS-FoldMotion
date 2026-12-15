@@ -14,9 +14,9 @@ All the heavy math (3D perspective matrix, 12-point SurfaceFlinger warp mesh, an
 
 ## Tested on
 
-- ColorOS 16
+- ColorOS 16.0.7
 - KernelSU-Next
-- LSPosed
+- LSPosed 2.2.2
 - `arm64-v8a`
 
 Screen size and density are read dynamically via `Display.getRealMetrics`, and camera distance / crop thresholds scale from the current screen width and height instead of hardcoded pixels. It should behave consistently across 720p, 1080p, 1.5K, 2K, foldables, tablets, portrait/landscape, and custom DPIs.
