@@ -32,6 +32,12 @@ public class SettingsActivity extends Activity {
     private boolean mDark;
     private float mDensity;
 
+    private static final String VERSION_NAME = "1.0.0";
+    private static final String REPO_API =
+            "https://api.github.com/repos/RakhaShi-0/ColorOS-FoldMotion/releases/latest";
+    private static final String REPO_RELEASES =
+            "https://github.com/RakhaShi-0/ColorOS-FoldMotion/releases/latest";
+
     private int mBgCanvas;
     private int mBgSurface;
     private int mBorder;
@@ -291,14 +297,30 @@ public class SettingsActivity extends Activity {
         root.addView(actions);
         addSpace(root, dp(10));
 
+        LinearLayout actions2 = new LinearLayout(this);
+        actions2.setOrientation(LinearLayout.HORIZONTAL);
+
         TextView btnRestart = makeFlatButton("Restart Launcher", false);
         btnRestart.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 restartLauncher();
             }
         });
-        root.addView(btnRestart, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
+        LinearLayout.LayoutParams b3 = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        b3.setMargins(0, 0, dp(8), 0);
+        actions2.addView(btnRestart, b3);
+
+        final TextView btnUpdate = makeFlatButton("Check updates", false);
+        btnUpdate.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                checkForUpdates(btnUpdate);
+            }
+        });
+        LinearLayout.LayoutParams b4 = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        b4.setMargins(dp(8), 0, 0, 0);
+        actions2.addView(btnUpdate, b4);
+
+        root.addView(actions2);
 
         TextView syncNote = new TextView(this);
         syncNote.setText("Live IPC sync active. Ensure FoldMotion is enabled in LSPosed with scope System Launcher.");
@@ -734,5 +756,258 @@ public class SettingsActivity extends Activity {
             canvas.drawLine(pad, cy, thumbX, cy, mFillPaint);
             canvas.drawCircle(thumbX, cy, 6.5f * mDensity, mThumbPaint);
         }
+    }
+
+    private void checkForUpdates(final TextView updateBtn) {
+        updateBtn.setText("Checking...");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String latestTag = null;
+                String releaseBody = "";
+                String releaseUrl = REPO_RELEASES;
+                String apkUrl = null;
+                try {
+                    java.net.HttpURLConnection conn = (java.net.HttpURLConnection)
+                            new java.net.URL(REPO_API).openConnection();
+                    conn.setConnectTimeout(6000);
+                    conn.setReadTimeout(6000);
+                    conn.setRequestProperty("Accept", "application/vnd.github+json");
+                    conn.setRequestProperty("User-Agent", "FoldMotion/" + VERSION_NAME);
+                    if (conn.getResponseCode() == 200) {
+                        java.io.BufferedReader br = new java.io.BufferedReader(
+                                new java.io.InputStreamReader(conn.getInputStream()));
+                        StringBuilder sb = new StringBuilder();
+                        String line;
+                        while ((line = br.readLine()) != null) sb.append(line);
+                        br.close();
+                        String json = sb.toString();
+                        latestTag = extractJsonString(json, "tag_name");
+                        String body = extractJsonString(json, "body");
+                        if (body != null) releaseBody = body.replace("\\r\\n", "\n").replace("\\n", "\n");
+                        String htmlUrl = extractJsonString(json, "html_url");
+                        if (htmlUrl != null && !htmlUrl.isEmpty()) releaseUrl = htmlUrl;
+                        String dl = extractJsonString(json, "browser_download_url");
+                        if (dl != null && dl.endsWith(".apk")) apkUrl = dl;
+                    }
+                    conn.disconnect();
+                } catch (Throwable ignored) {}
+                final String fTag = latestTag;
+                final String fNotes = releaseBody;
+                final String fUrl = (apkUrl != null) ? apkUrl : releaseUrl;
+                Runnable uiTask = new Runnable() {
+                    @Override public void run() {
+                        updateBtn.setText("Check updates");
+                        if (fTag == null || fTag.isEmpty()) {
+                            Toast.makeText(SettingsActivity.this, "Unable to reach GitHub", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        String clean = fTag.startsWith("v") ? fTag.substring(1) : fTag;
+                        boolean newer = isNewerVersion(clean, VERSION_NAME);
+                        showChangelogDialog(
+                                fTag,
+                                newer,
+                                fNotes.isEmpty() ? "No release notes provided" : fNotes,
+                                newer ? fUrl : null
+                        );
+                    }
+                };
+                try {
+                    View.class.getMethod("post", Runnable.class).invoke(updateBtn, uiTask);
+                } catch (Throwable ignored) {}
+            }
+        }).start();
+    }
+
+    private void showChangelogDialog(String remoteTag, boolean newer, String message, final String downloadUrl) {
+        try {
+            Class<?> dlgCls = Class.forName("android.app.Dialog");
+            final Object dlg = dlgCls.getConstructor(Class.forName("android.content.Context")).newInstance(this);
+            dlgCls.getMethod("requestWindowFeature", int.class).invoke(dlg, 1);
+
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            GradientDrawable cardBg = new GradientDrawable();
+            cardBg.setColor(mBgSurface);
+            cardBg.setCornerRadius(dp(18));
+            cardBg.setStroke(Math.max(1, Math.round(mDensity)), mBorder);
+            card.setBackground(cardBg);
+            card.setPadding(dp(20), dp(20), dp(20), dp(20));
+
+            LinearLayout hdr = new LinearLayout(this);
+            hdr.setOrientation(LinearLayout.HORIZONTAL);
+            hdr.setGravity(Gravity.CENTER_VERTICAL);
+
+            TextView titleTv = new TextView(this);
+            titleTv.setText(newer ? "Update available" : "Up to date");
+            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
+            titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+            titleTv.setTextColor(mTextPrimary);
+            hdr.addView(titleTv, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView tagTv = new TextView(this);
+            tagTv.setText(newer ? ("v" + VERSION_NAME + " \u2192 " + remoteTag) : remoteTag);
+            tagTv.setTypeface(Typeface.MONOSPACE);
+            tagTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            tagTv.setTextColor(newer ? (mDark ? 0xFF60A5FA : 0xFF2563EB) : mTextSecondary);
+            hdr.addView(tagTv);
+            card.addView(hdr);
+
+            View div = new View(this);
+            div.setBackground(solidRect(mBorder, 0f));
+            LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, Math.round(mDensity)));
+            divLp.setMargins(0, dp(12), 0, dp(12));
+            card.addView(div, divLp);
+
+            ScrollView sv = new ScrollView(this);
+            LinearLayout notesCol = new LinearLayout(this);
+            notesCol.setOrientation(LinearLayout.VERTICAL);
+            String[] lines = message.split("\n");
+            boolean firstLine = true;
+            for (String raw : lines) {
+                String line = raw.trim().replace("**", "").replace("`", "");
+                if (line.isEmpty()) continue;
+                if (line.startsWith("#")) {
+                    while (line.startsWith("#")) line = line.substring(1).trim();
+                    TextView hTv = new TextView(this);
+                    hTv.setText(line);
+                    hTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+                    hTv.setTypeface(Typeface.DEFAULT_BOLD);
+                    hTv.setTextColor(mTextPrimary);
+                    hTv.setPadding(0, firstLine ? 0 : dp(10), 0, dp(4));
+                    notesCol.addView(hTv);
+                } else if (line.startsWith("- ") || line.startsWith("* ")) {
+                    LinearLayout bRow = new LinearLayout(this);
+                    bRow.setOrientation(LinearLayout.HORIZONTAL);
+                    bRow.setPadding(0, dp(2), 0, dp(2));
+                    TextView bul = new TextView(this);
+                    bul.setText("\u2022");
+                    bul.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+                    bul.setTextColor(mTextSecondary);
+                    bul.setPadding(0, 0, dp(8), 0);
+                    TextView item = new TextView(this);
+                    item.setText(line.substring(2).trim());
+                    item.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+                    item.setTextColor(mTextSecondary);
+                    bRow.addView(bul);
+                    bRow.addView(item, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                    notesCol.addView(bRow);
+                } else {
+                    TextView pTv = new TextView(this);
+                    pTv.setText(line);
+                    pTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+                    pTv.setTextColor(mTextSecondary);
+                    pTv.setPadding(0, dp(2), 0, dp(2));
+                    notesCol.addView(pTv);
+                }
+                firstLine = false;
+            }
+            sv.addView(notesCol);
+            int screenH = getResources().getDisplayMetrics().heightPixels;
+            int screenW = getResources().getDisplayMetrics().widthPixels;
+            int maxNotesH = Math.min(dp(260), Math.max(dp(120), screenH / 3));
+            card.addView(sv, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, maxNotesH));
+
+            LinearLayout btnRow = new LinearLayout(this);
+            btnRow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            brLp.topMargin = dp(16);
+
+            final java.lang.reflect.Method dismissM = dlgCls.getMethod("dismiss");
+            if (downloadUrl != null) {
+                TextView closeBtn = makeFlatButton("Close", false);
+                closeBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        try { dismissM.invoke(dlg); } catch (Throwable ignored) {}
+                    }
+                });
+                LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+                cbLp.rightMargin = dp(6);
+                btnRow.addView(closeBtn, cbLp);
+
+                TextView dlBtn = makeFlatButton("Download APK", true);
+                dlBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        try { dismissM.invoke(dlg); } catch (Throwable ignored) {}
+                        openUrl(downloadUrl);
+                    }
+                });
+                LinearLayout.LayoutParams dbLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+                dbLp.leftMargin = dp(6);
+                btnRow.addView(dlBtn, dbLp);
+            } else {
+                TextView okBtn = makeFlatButton("Close", false);
+                okBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        try { dismissM.invoke(dlg); } catch (Throwable ignored) {}
+                    }
+                });
+                btnRow.addView(okBtn, new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
+            }
+            card.addView(btnRow, brLp);
+
+            dlgCls.getMethod("setContentView", View.class).invoke(dlg, card);
+            Object win = dlgCls.getMethod("getWindow").invoke(dlg);
+            if (win != null) {
+                Class<?> cdCls = Class.forName("android.graphics.drawable.ColorDrawable");
+                Object trans = cdCls.getConstructor(int.class).newInstance(0);
+                win.getClass().getMethod("setBackgroundDrawable", Class.forName("android.graphics.drawable.Drawable"))
+                        .invoke(win, trans);
+                int w = Math.round(screenW * 0.90f);
+                win.getClass().getMethod("setLayout", int.class, int.class)
+                        .invoke(win, w, LinearLayout.LayoutParams.WRAP_CONTENT);
+            }
+            dlgCls.getMethod("show").invoke(dlg);
+        } catch (Throwable t) {
+            if (downloadUrl != null) openUrl(downloadUrl);
+            else Toast.makeText(this, "Latest: " + remoteTag, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void openUrl(String url) {
+        try {
+            Class<?> uriCls = Class.forName("android.net.Uri");
+            Object uri = uriCls.getMethod("parse", String.class).invoke(null, url);
+            Class<?> intentCls = Class.forName("android.content.Intent");
+            Object intent = intentCls.getConstructor(String.class, uriCls)
+                    .newInstance("android.intent.action.VIEW", uri);
+            Activity.class.getMethod("startActivity", intentCls).invoke(this, intent);
+        } catch (Throwable t) {
+            Toast.makeText(this, url, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private static String extractJsonString(String json, String key) {
+        String needle = "\"" + key + "\"";
+        int idx = json.indexOf(needle);
+        if (idx < 0) return null;
+        int colon = json.indexOf(':', idx + needle.length());
+        if (colon < 0) return null;
+        int q1 = json.indexOf('"', colon + 1);
+        if (q1 < 0) return null;
+        int i = q1 + 1;
+        while (i < json.length()) {
+            char c = json.charAt(i);
+            if (c == '\\') { i += 2; continue; }
+            if (c == '"') return json.substring(q1 + 1, i);
+            i++;
+        }
+        return null;
+    }
+
+    private static boolean isNewerVersion(String remote, String local) {
+        try {
+            String[] r = remote.split("\\.");
+            String[] l = local.split("\\.");
+            int n = Math.max(r.length, l.length);
+            for (int i = 0; i < n; i++) {
+                int rv = (i < r.length) ? Integer.parseInt(r[i].replaceAll("[^0-9]", "")) : 0;
+                int lv = (i < l.length) ? Integer.parseInt(l[i].replaceAll("[^0-9]", "")) : 0;
+                if (rv != lv) return rv > lv;
+            }
+        } catch (Throwable ignored) {}
+        return false;
     }
 }
