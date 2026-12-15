@@ -141,9 +141,7 @@ public class FoldHook implements IXposedHookLoadPackage {
     };
 
     private static volatile long sRecentsSettleUntilNs = 0L;
-    private static volatile long sLastWidgetNs = 0L;
     private static volatile long sLastFivIconNs = 0L;
-    private static volatile long sLastCreateHomeNs = 0L;
     private static volatile long sLastFlatHoldNs = 0L;
     private static volatile boolean sGestureTargetIsHome = true;
     private static volatile boolean sZoomWindowPending = false;
@@ -302,8 +300,6 @@ public class FoldHook implements IXposedHookLoadPackage {
 
                     float weight = 1.0f;
                     long nowNs = System.nanoTime();
-                    sLastWidgetNs = 0L;
-                    sLastCreateHomeNs = 0L;
                     boolean isWidgetOrig = false;
                     if (fMOriginalIcon != null) {
                         try {
@@ -539,8 +535,6 @@ public class FoldHook implements IXposedHookLoadPackage {
 
                         Object props = (mForSurface != null) ? mForSurface.invoke(tx, sc) : null;
                         initRuntimeOnce();
-                        sLastWidgetNs = 0L;
-                        sLastCreateHomeNs = 0L;
                         if (!FoldConfig.sEnabled || !FoldConfig.sIconSync) {
                             if (sMatrix4x4Supported && props != null) {
                                 invokeSetMatrix4x4(props, IDENTITY_16);
@@ -1096,7 +1090,6 @@ public class FoldHook implements IXposedHookLoadPackage {
                 protected void beforeHookedMethod(MethodHookParam param) {
                     sZoomWindowPending = false;
                     sGestureTargetIsHome = true;
-                    sLastCreateHomeNs = System.nanoTime();
                 }
             });
             XC_MethodHook zoomHook = new XC_MethodHook() {
@@ -1591,6 +1584,8 @@ public class FoldHook implements IXposedHookLoadPackage {
                 if (!inTaskSim && delta >= 0f && sx > 0.36f && sx < 0.85f) {
                     st.suppressThisTransition = true;
                 }
+            } else if (st.suppressThisTransition && !inTaskSim && delta > 0.008f && sx < 0.28f) {
+                st.suppressThisTransition = false;
             }
             if (st.suppressThisTransition) {
                 resetSurfaceProps(st, props, sc);
@@ -1648,8 +1643,9 @@ public class FoldHook implements IXposedHookLoadPackage {
                         sLastFlatHoldNs = nowNs;
                     }
                 } else {
-                    if (!st.holdSettled && delta > 0.008f) {
+                    if (delta > 0.008f && !sZoomWindowPending) {
                         st.inNavpillSession = false;
+                        st.holdSettled = false;
                         st.dir = 1f;
                     } else if (st.holdSettled) {
                         // Only re-arm warp if genuinely heading Home (endTarget == HOME & not ZoomWindow)

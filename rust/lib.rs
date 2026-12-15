@@ -7,17 +7,17 @@ fn eval_bell(p: f32, is_open: bool, open_end_p: f32, uncurl_speed: f32) -> f32 {
     let spd = uncurl_speed.clamp(0.15, 2.50);
     if is_open {
         // OPEN:
-        // - Immediate smooth C1 lift-off from icon origin (peak at u=0.30) so 1.00x morphs right away
+        // - Immediate fast sine lift-off (peak at u=0.22) so icon has 3D tilt/warp right on tap
         // - Smooth cosine uncurl into open_end_p
         let end_p = open_end_p.clamp(0.75, 0.99);
         let u = (pc / end_p).clamp(0.0, 1.0);
         if u <= 0.0 || u >= 1.0 {
             0.0
         } else {
-            let peak = 0.30;
+            let peak = 0.22;
             if u < peak {
                 let k = u / peak;
-                (0.5 * (1.0 - (k * std::f32::consts::PI).cos())).powf(1.05)
+                (k * std::f32::consts::FRAC_PI_2).sin().powf(0.65)
             } else {
                 let k = (u - peak) / (1.0 - peak);
                 (0.5 * (1.0 + (k * std::f32::consts::PI).cos())).powf(0.85 * spd)
