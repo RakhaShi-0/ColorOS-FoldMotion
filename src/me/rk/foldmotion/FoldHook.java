@@ -561,7 +561,8 @@ public class FoldHook implements IXposedHookLoadPackage {
                         } else {
                             sIconCloseRamping = false;
                         }
-                        if (Math.abs(iw - ih) > Math.max(8, Math.min(iw, ih) / 10)) {
+                        if (Math.abs(iw - ih) > Math.max(8, Math.min(iw, ih) / 10)
+                                || Math.max(iw, ih) > Math.round(sw * 0.28f)) {
                             float uW = Math.max(0f, Math.min(1f, (p - 0.38f) / 0.24f));
                             weight *= uW * uW * (3f - 2f * uW);
                         }
@@ -952,7 +953,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                 }
             });
 
-            XposedBridge.log(TAG + ": Hooked v1.0.0 SmoothCore + RustFrame"
+            XposedBridge.log(TAG + ": Hooked v1.0.1 SmoothCore + RustFrame"
                     + (fMSurface == null ? " [WARN: mSurface=null]" : ""));
             Handler h = getMainHandler();
             if (h != null) {
