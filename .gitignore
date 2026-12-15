@@ -1,0 +1,22 @@
+# Build outputs
+build/
+*.apk
+*.idsig
+*.dex
+*.class
+*.o
+*.so
+
+# Keystores & local secrets
+*.jks
+*.keystore
+*.pk8
+*.pem
+
+# IDE & OS
+.idea/
+.vscode/
+.gradle/
+*.iml
+.DS_Store
+Thumbs.db
