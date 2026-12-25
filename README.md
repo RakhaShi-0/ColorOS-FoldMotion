@@ -55,7 +55,7 @@ Needs `rustc` (`aarch64-linux-android` / ARM64), OpenJDK 11+, `aapt2`, `d8.jar`,
 bash build.sh
 ```
 
-Output APK: `build/FoldMotion_v1.0.3.apk`.
+Output APK: `build/FoldMotion_v1.0.4.apk`.
 
 ## License
 

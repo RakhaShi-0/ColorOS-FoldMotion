@@ -32,7 +32,7 @@ public class SettingsActivity extends Activity {
     private boolean mDark;
     private float mDensity;
 
-    private static final String VERSION_NAME = "1.0.3";
+    private static final String VERSION_NAME = "1.0.4";
     private static final String REPO_API =
             "https://api.github.com/repos/RakhaShi-0/ColorOS-FoldMotion/releases/latest";
     private static final String REPO_RELEASES =
@@ -128,7 +128,7 @@ public class SettingsActivity extends Activity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView ver = new TextView(this);
-        ver.setText("v1.0.3");
+        ver.setText("v" + VERSION_NAME);
         ver.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         ver.setTypeface(Typeface.MONOSPACE);
         ver.setTextColor(mTextSecondary);

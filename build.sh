@@ -16,7 +16,7 @@ if [ -z "$KEYSTORE" ]; then
         KEYSTORE="build/debug.keystore"
     fi
 fi
-OUT_APK="build/FoldMotion_v1.0.3.apk"
+OUT_APK="build/FoldMotion_v1.0.4.apk"
 
 mkdir -p build/lib/arm64-v8a build/classes build/dex
 rm -rf build/classes/* build/dex/*
