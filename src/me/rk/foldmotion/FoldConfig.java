@@ -27,6 +27,7 @@ public final class FoldConfig {
     public static final String KEY_CLEAN_FUNNEL = "clean_funnel";
     public static final String KEY_HOT_PARALLEL_FIX = "hot_parallel_fix";
     public static final String KEY_ICON_SYNC = "icon_sync";
+    public static final String KEY_INSTANT_LAUNCH = "instant_launch";
 
     public static final boolean DEF_ENABLED = true;
     public static final int DEF_TILT_STRENGTH = 100;
@@ -37,6 +38,7 @@ public final class FoldConfig {
     public static final boolean DEF_CLEAN_FUNNEL = true;
     public static final boolean DEF_HOT_PARALLEL_FIX = true;
     public static final boolean DEF_ICON_SYNC = true;
+    public static final boolean DEF_INSTANT_LAUNCH = true;
 
     // Hot-path volatile state read inside com.android.launcher frame callbacks
     public static volatile boolean sEnabled = DEF_ENABLED;
@@ -48,6 +50,7 @@ public final class FoldConfig {
     public static volatile boolean sCleanFunnel = DEF_CLEAN_FUNNEL;
     public static volatile boolean sHotParallelFix = DEF_HOT_PARALLEL_FIX;
     public static volatile boolean sIconSync = DEF_ICON_SYNC;
+    public static volatile boolean sInstantLaunch = DEF_INSTANT_LAUNCH;
 
     private static volatile boolean sObserverRegistered = false;
 
@@ -73,10 +76,16 @@ public final class FoldConfig {
         sCleanFunnel = b.getBoolean(KEY_CLEAN_FUNNEL, DEF_CLEAN_FUNNEL);
         sHotParallelFix = b.getBoolean(KEY_HOT_PARALLEL_FIX, DEF_HOT_PARALLEL_FIX);
         sIconSync = b.getBoolean(KEY_ICON_SYNC, DEF_ICON_SYNC);
+        sInstantLaunch = b.getBoolean(KEY_INSTANT_LAUNCH, DEF_INSTANT_LAUNCH);
     }
 
+    @SuppressWarnings("deprecation")
     public static SharedPreferences getPrefs(Context ctx) {
-        return ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        try {
+            return ctx.getSharedPreferences(PREFS_NAME, 1); // MODE_WORLD_READABLE for LSPosed xposedsharedprefs
+        } catch (Throwable ignored) {
+            return ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        }
     }
 
     public static Bundle readBundleFromPrefs(Context ctx) {
@@ -93,13 +102,14 @@ public final class FoldConfig {
             b.putBoolean(KEY_CLEAN_FUNNEL, sp.getBoolean(KEY_CLEAN_FUNNEL, DEF_CLEAN_FUNNEL));
             b.putBoolean(KEY_HOT_PARALLEL_FIX, sp.getBoolean(KEY_HOT_PARALLEL_FIX, DEF_HOT_PARALLEL_FIX));
             b.putBoolean(KEY_ICON_SYNC, sp.getBoolean(KEY_ICON_SYNC, DEF_ICON_SYNC));
+            b.putBoolean(KEY_INSTANT_LAUNCH, sp.getBoolean(KEY_INSTANT_LAUNCH, DEF_INSTANT_LAUNCH));
         } catch (Throwable ignored) {}
         return b;
     }
 
     public static void saveToPrefs(Context ctx, boolean enabled, int tilt, int warp,
             int uncurl, int uncurlSpeed, int animRate, boolean cleanFunnel,
-            boolean hotParallelFix, boolean iconSync) {
+            boolean hotParallelFix, boolean iconSync, boolean instantLaunch) {
         if (ctx == null) return;
         SharedPreferences sp = getPrefs(ctx);
         sp.edit()
@@ -112,6 +122,7 @@ public final class FoldConfig {
                 .putBoolean(KEY_CLEAN_FUNNEL, cleanFunnel)
                 .putBoolean(KEY_HOT_PARALLEL_FIX, hotParallelFix)
                 .putBoolean(KEY_ICON_SYNC, iconSync)
+                .putBoolean(KEY_INSTANT_LAUNCH, instantLaunch)
                 .commit();
         try {
             ContentResolver cr = ctx.getContentResolver();
@@ -121,31 +132,124 @@ public final class FoldConfig {
         } catch (Throwable ignored) {}
     }
 
+    private static final String CACHE_PREFS_NAME = "foldmotion_cache";
     private static volatile boolean sConfigSynced = false;
+    private static volatile boolean sProviderSynced = false;
+    private static volatile ClassLoader sXposedCl = null;
+    public static volatile String sSyncDiag = "none";
 
     public static boolean isConfigSynced() {
         return sConfigSynced;
     }
 
-    public static boolean pullFromProvider(Context ctx) {
-        if (ctx == null) return false;
+    private static void saveCachePrefs(Context ctx, Bundle b) {
+        if (ctx == null || b == null) return;
         try {
-            ContentResolver cr = ctx.getContentResolver();
-            if (cr != null) {
-                Bundle res = cr.call(CONTENT_URI, "get", null, null);
-                if (res != null && res.getInt(KEY_ANIM_RATE, -1) > 0) {
-                    applyBundle(res);
+            SharedPreferences sp = ctx.getSharedPreferences(CACHE_PREFS_NAME, Context.MODE_PRIVATE);
+            sp.edit()
+                    .putBoolean(KEY_ENABLED, b.getBoolean(KEY_ENABLED, DEF_ENABLED))
+                    .putInt(KEY_TILT_STRENGTH, b.getInt(KEY_TILT_STRENGTH, DEF_TILT_STRENGTH))
+                    .putInt(KEY_SUCTION_WARP, b.getInt(KEY_SUCTION_WARP, DEF_SUCTION_WARP))
+                    .putInt(KEY_UNCURL_END, b.getInt(KEY_UNCURL_END, DEF_UNCURL_END))
+                    .putInt(KEY_UNCURL_SPEED, b.getInt(KEY_UNCURL_SPEED, DEF_UNCURL_SPEED))
+                    .putInt(KEY_ANIM_RATE, b.getInt(KEY_ANIM_RATE, DEF_ANIM_RATE))
+                    .putBoolean(KEY_CLEAN_FUNNEL, b.getBoolean(KEY_CLEAN_FUNNEL, DEF_CLEAN_FUNNEL))
+                    .putBoolean(KEY_HOT_PARALLEL_FIX, b.getBoolean(KEY_HOT_PARALLEL_FIX, DEF_HOT_PARALLEL_FIX))
+                    .putBoolean(KEY_ICON_SYNC, b.getBoolean(KEY_ICON_SYNC, DEF_ICON_SYNC))
+                    .putBoolean(KEY_INSTANT_LAUNCH, b.getBoolean(KEY_INSTANT_LAUNCH, DEF_INSTANT_LAUNCH))
+                    .apply();
+        } catch (Throwable ignored) {}
+    }
+
+    private static Bundle readBundleFromSharedPrefs(SharedPreferences sp) {
+        if (sp == null) return null;
+        int rate = sp.getInt(KEY_ANIM_RATE, -1);
+        if (rate <= 0) return null;
+        Bundle b = new Bundle();
+        b.putBoolean(KEY_ENABLED, sp.getBoolean(KEY_ENABLED, DEF_ENABLED));
+        b.putInt(KEY_TILT_STRENGTH, clamp(sp.getInt(KEY_TILT_STRENGTH, DEF_TILT_STRENGTH), 0, 200));
+        b.putInt(KEY_SUCTION_WARP, clamp(sp.getInt(KEY_SUCTION_WARP, DEF_SUCTION_WARP), 0, 350));
+        b.putInt(KEY_UNCURL_END, clamp(sp.getInt(KEY_UNCURL_END, DEF_UNCURL_END), 80, 98));
+        b.putInt(KEY_UNCURL_SPEED, clamp(sp.getInt(KEY_UNCURL_SPEED, DEF_UNCURL_SPEED), 15, 250));
+        b.putInt(KEY_ANIM_RATE, clamp(rate, 25, 250));
+        b.putBoolean(KEY_CLEAN_FUNNEL, sp.getBoolean(KEY_CLEAN_FUNNEL, DEF_CLEAN_FUNNEL));
+        b.putBoolean(KEY_HOT_PARALLEL_FIX, sp.getBoolean(KEY_HOT_PARALLEL_FIX, DEF_HOT_PARALLEL_FIX));
+        b.putBoolean(KEY_ICON_SYNC, sp.getBoolean(KEY_ICON_SYNC, DEF_ICON_SYNC));
+        b.putBoolean(KEY_INSTANT_LAUNCH, sp.getBoolean(KEY_INSTANT_LAUNCH, DEF_INSTANT_LAUNCH));
+        return b;
+    }
+
+    public static boolean pullFromProvider(Context ctx) {
+        if (ctx != null) {
+            try {
+                ContentResolver cr = ctx.getContentResolver();
+                if (cr != null) {
+                    Bundle res = cr.call(CONTENT_URI, "get", null, null);
+                    if (res != null && res.getInt(KEY_ANIM_RATE, -1) > 0) {
+                        applyBundle(res);
+                        saveCachePrefs(ctx, res);
+                        sConfigSynced = true;
+                        sProviderSynced = true;
+                        sSyncDiag = "provider";
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        // Fallback 1: LSPosed XSharedPreferences if exposed in the bridge classloader
+        ClassLoader[] cls = {
+                sXposedCl,
+                (sXposedCl != null) ? sXposedCl.getParent() : null,
+                FoldConfig.class.getClassLoader()
+        };
+        for (int i = 0; i < cls.length; i++) {
+            ClassLoader cl = cls[i];
+            if (cl == null) continue;
+            try {
+                Class<?> xspCls = Class.forName("de.robv.android.xposed.XSharedPreferences", true, cl);
+                Object xsp = xspCls.getConstructor(String.class, String.class)
+                        .newInstance(PKG_NAME, PREFS_NAME);
+                xspCls.getMethod("reload").invoke(xsp);
+                if (xsp instanceof SharedPreferences) {
+                    Bundle b = readBundleFromSharedPrefs((SharedPreferences) xsp);
+                    if (b != null) {
+                        applyBundle(b);
+                        saveCachePrefs(ctx, b);
+                        sConfigSynced = true;
+                        sProviderSynced = true;
+                        sSyncDiag = "xsp";
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        // Fallback 2: last synced snapshot in hooked app's own private SharedPreferences
+        if (ctx != null) {
+            try {
+                SharedPreferences sp = ctx.getSharedPreferences(CACHE_PREFS_NAME, Context.MODE_PRIVATE);
+                Bundle cached = readBundleFromSharedPrefs(sp);
+                if (cached != null) {
+                    applyBundle(cached);
                     sConfigSynced = true;
+                    sSyncDiag = "cache";
                     return true;
                 }
-            }
-        } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {}
+        }
+        sSyncDiag = "default";
         return false;
+    }
+
+    public static void initInHookedApp(final Context appCtx, final Handler mainHandler, final ClassLoader xposedCl) {
+        if (xposedCl != null && sXposedCl == null) {
+            sXposedCl = xposedCl;
+        }
+        initInHookedApp(appCtx, mainHandler);
     }
 
     public static void initInHookedApp(final Context appCtx, final Handler mainHandler) {
         if (appCtx == null) return;
-        if (!sConfigSynced) {
+        if (!sProviderSynced) {
             pullFromProvider(appCtx);
         }
         if (sObserverRegistered) return;
@@ -153,12 +257,12 @@ public final class FoldConfig {
             if (sObserverRegistered) return;
             sObserverRegistered = true;
         }
-        if (!sConfigSynced && mainHandler != null) {
+        if (!sProviderSynced && mainHandler != null) {
             final long[] delays = {500L, 1500L, 3500L};
             for (final long d : delays) {
                 mainHandler.postDelayed(new Runnable() {
                     @Override public void run() {
-                        if (!sConfigSynced) {
+                        if (!sProviderSynced) {
                             pullFromProvider(appCtx);
                         }
                     }

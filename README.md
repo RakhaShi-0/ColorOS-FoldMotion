@@ -39,6 +39,7 @@ If a ROM build doesn't support `SurfaceControl.Transaction.setWarpEffect` or `Su
 - **Clean Funnel Pinch** - stronger inward pinch on the lower corners to avoid outward horns.
 - **Icon-Synced Morphing** - syncs window crop, corner radius, and icon alpha with the launcher icon.
 - **Suppress Hot Parallel Corners** - clamps leftover corner radius right before full-screen settle.
+- **Instant Cold Launch** - starts cold app openings immediately from the launcher thumbnail layer without waiting for first-frame inflation, keeping FoldMotion tilt/warp attached until app draw.
 - **Suction Warp** (`0–350%`) - how strongly the window sucks toward the icon.
 - **3D Tilt Strength** (`0–200%`) - perspective tilt intensity based on icon position.
 - **Uncurl Completion** (`80–98%`) - when the open warp finishes flattening out.
@@ -54,7 +55,7 @@ Needs `rustc` (`aarch64-linux-android` / ARM64), OpenJDK 11+, `aapt2`, `d8.jar`,
 bash build.sh
 ```
 
-Output APK: `build/FoldMotion_v1.0.0.apk`.
+Output APK: `build/FoldMotion_v1.0.3.apk`.
 
 ## License
 

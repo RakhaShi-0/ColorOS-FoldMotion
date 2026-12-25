@@ -32,7 +32,7 @@ public class SettingsActivity extends Activity {
     private boolean mDark;
     private float mDensity;
 
-    private static final String VERSION_NAME = "1.0.2";
+    private static final String VERSION_NAME = "1.0.3";
     private static final String REPO_API =
             "https://api.github.com/repos/RakhaShi-0/ColorOS-FoldMotion/releases/latest";
     private static final String REPO_RELEASES =
@@ -50,6 +50,7 @@ public class SettingsActivity extends Activity {
     private boolean mCleanFunnel;
     private boolean mIconSync;
     private boolean mHotParallelFix;
+    private boolean mInstantLaunch;
     private int mWarpPct;
     private int mTiltPct;
     private int mUncurlPct;
@@ -62,6 +63,7 @@ public class SettingsActivity extends Activity {
     private CleanToggle mToggleCleanFunnel;
     private CleanToggle mToggleIconSync;
     private CleanToggle mToggleHotCorner;
+    private CleanToggle mToggleInstantLaunch;
     private SliderRow mRowWarp;
     private SliderRow mRowTilt;
     private SliderRow mRowUncurl;
@@ -126,7 +128,7 @@ public class SettingsActivity extends Activity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView ver = new TextView(this);
-        ver.setText("v1.0.2");
+        ver.setText("v1.0.3");
         ver.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         ver.setTypeface(Typeface.MONOSPACE);
         ver.setTextColor(mTextSecondary);
@@ -194,9 +196,18 @@ public class SettingsActivity extends Activity {
 
         mToggleHotCorner = addToggleRow(engineCard, "Hot Parallel Corner Clamp",
                 "Prevent lingering rounded corners on fullscreen landing",
-                mHotParallelFix, false, new ToggleListener() {
+                mHotParallelFix, true, new ToggleListener() {
                     @Override public void onChanged(boolean checked) {
                         mHotParallelFix = checked;
+                        persistAndUpdate();
+                    }
+                });
+
+        mToggleInstantLaunch = addToggleRow(engineCard, "Instant Cold Launch",
+                "HyperOS-style zero-delay launch animation before app loads",
+                mInstantLaunch, false, new ToggleListener() {
+                    @Override public void onChanged(boolean checked) {
+                        mInstantLaunch = checked;
                         persistAndUpdate();
                     }
                 });
@@ -361,6 +372,7 @@ public class SettingsActivity extends Activity {
         mCleanFunnel = sp.getBoolean(FoldConfig.KEY_CLEAN_FUNNEL, FoldConfig.DEF_CLEAN_FUNNEL);
         mIconSync = sp.getBoolean(FoldConfig.KEY_ICON_SYNC, FoldConfig.DEF_ICON_SYNC);
         mHotParallelFix = sp.getBoolean(FoldConfig.KEY_HOT_PARALLEL_FIX, FoldConfig.DEF_HOT_PARALLEL_FIX);
+        mInstantLaunch = sp.getBoolean(FoldConfig.KEY_INSTANT_LAUNCH, FoldConfig.DEF_INSTANT_LAUNCH);
         mWarpPct = FoldConfig.clamp(sp.getInt(FoldConfig.KEY_SUCTION_WARP, FoldConfig.DEF_SUCTION_WARP), 0, 350);
         mTiltPct = FoldConfig.clamp(sp.getInt(FoldConfig.KEY_TILT_STRENGTH, FoldConfig.DEF_TILT_STRENGTH), 0, 200);
         mUncurlPct = FoldConfig.clamp(sp.getInt(FoldConfig.KEY_UNCURL_END, FoldConfig.DEF_UNCURL_END), 80, 98);
@@ -370,7 +382,7 @@ public class SettingsActivity extends Activity {
 
     private void persistAndUpdate() {
         FoldConfig.saveToPrefs(this, mEnabled, mTiltPct, mWarpPct, mUncurlPct,
-                mUncurlSpeedPct, mAnimRatePct, mCleanFunnel, mHotParallelFix, mIconSync);
+                mUncurlSpeedPct, mAnimRatePct, mCleanFunnel, mHotParallelFix, mIconSync, mInstantLaunch);
         mPreview.setParams(mEnabled, mTiltPct / 100f, mWarpPct / 100f,
                 mUncurlPct / 100f, mAnimRatePct / 100f, mCleanFunnel);
     }
@@ -380,6 +392,7 @@ public class SettingsActivity extends Activity {
         mCleanFunnel = FoldConfig.DEF_CLEAN_FUNNEL;
         mIconSync = FoldConfig.DEF_ICON_SYNC;
         mHotParallelFix = FoldConfig.DEF_HOT_PARALLEL_FIX;
+        mInstantLaunch = FoldConfig.DEF_INSTANT_LAUNCH;
         mWarpPct = FoldConfig.DEF_SUCTION_WARP;
         mTiltPct = FoldConfig.DEF_TILT_STRENGTH;
         mUncurlPct = FoldConfig.DEF_UNCURL_END;
@@ -390,6 +403,7 @@ public class SettingsActivity extends Activity {
         mToggleCleanFunnel.setChecked(mCleanFunnel);
         mToggleIconSync.setChecked(mIconSync);
         mToggleHotCorner.setChecked(mHotParallelFix);
+        mToggleInstantLaunch.setChecked(mInstantLaunch);
         mRowWarp.setValue(mWarpPct);
         mRowTilt.setValue(mTiltPct);
         mRowUncurl.setValue(mUncurlPct);

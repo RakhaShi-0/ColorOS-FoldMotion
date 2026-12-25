@@ -1,24 +1,31 @@
 package me.rk.foldmotion;
 
 import android.animation.ValueAnimator;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.graphics.Canvas;
 import android.graphics.Matrix;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.drawable.Drawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.DisplayMetrics;
+import android.util.TypedValue;
 import android.view.SurfaceControl;
 import android.view.View;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -142,9 +149,14 @@ public class FoldHook implements IXposedHookLoadPackage {
 
     private static volatile long sRecentsSettleUntilNs = 0L;
     private static volatile long sLastFivIconNs = 0L;
+    private static volatile long sLastIconLaunchNs = 0L;
+    private static volatile long sLastRecentsLaunchNs = 0L;
     private static volatile long sLastFlatHoldNs = 0L;
     private static volatile boolean sGestureTargetIsHome = true;
     private static volatile boolean sZoomWindowPending = false;
+    private static volatile boolean sSwipeGestureActive = false;
+    private static volatile boolean sBreakOpenActive = false;
+    private static volatile boolean sMotionPauseActive = false;
     private static volatile Method mIsAnimToZoom = null;
     private static volatile long sIconCloseStartNs = 0L;
     private static volatile boolean sIconCloseRamping = false;
@@ -165,6 +177,72 @@ public class FoldHook implements IXposedHookLoadPackage {
     private static volatile float sLastCloseRx = 0f;
     private static volatile float sLastCloseRy = 0f;
     private static volatile long sLastCloseNs = 0L;
+
+    // HyperOS-style Instant Cold Launch state (native ColorOS PreStart pipeline)
+    private static volatile Object sPreStartIntent = null;
+    private static volatile String sPreStartPkg = null;
+    private static volatile long sPreStartCaptureMs = 0L;
+    private static volatile WeakReference<Context> sLauncherCtxRef = null;
+    private static volatile WeakReference<Drawable> sPreStartIconRef = null;
+    // Strong refs prevent ART GC from collecting OplusLauncherAppTransitionHelperV2's WeakReferences
+    private static volatile Object sPreStartAnimSetStrong = null;
+    private static volatile Object sPreStartRunnerStrong = null;
+    private static volatile SurfaceControl sPaintedThumbSc = null;
+    private static volatile boolean sPaintedThumbOk = false;
+    private static final Object sPaintLock = new Object();
+    private static volatile boolean sPaintInProgress = false;
+    private static volatile java.util.concurrent.ExecutorService sSplashExecutor = null;
+    private static volatile boolean sColdPreStartPrepared = false;
+    private static volatile boolean sColdPreStartActive = false;
+    private static volatile long sColdPreStartShowMs = 0L;
+    private static volatile long sPreStartHandoffUntilNs = 0L;
+    private static volatile Method mGetThumbSc = null;
+    private static volatile Method mForceReleaseThumb = null;
+    private static volatile Method mIsPreStartFromDown = null;
+    private static volatile Field fForceReleaseRunnable = null;
+    private static volatile Handler sOplusMainHandler = null;
+    private static volatile Method mHelperGetLauncher = null;
+    private static volatile Field fCallbackHelperRef = null;
+    private static volatile Field fCallbackPkg = null;
+    private static volatile Constructor<?> ctorSurfaceFromSc = null;
+    private static volatile Method mSurfaceLockHwCanvas = null;
+    private static volatile Method mSurfaceLockCanvas = null;
+    private static volatile Method mSurfaceUnlockAndPost = null;
+    private static volatile Method mSurfaceRelease = null;
+    private static volatile Method mCanvasGetWidth = null;
+    private static volatile Method mCanvasGetHeight = null;
+    private static volatile boolean sSurfaceApiInit = false;
+    private static volatile boolean sSurfaceApiOk = false;
+
+    // RectTransformHelper lockstep mirror & reparent reflection (for cold apps with bufferless Task leash)
+    private static volatile Field fRthAnimType = null;
+    private static volatile Field fRthClipRect = null;
+    private static volatile Method mRthUpdateCrop = null;
+    private static volatile Method mTpGetScale = null;
+    private static volatile Method mTpGetX = null;
+    private static volatile Method mTpGetY = null;
+    private static volatile Method mTpGetAlpha = null;
+    private static volatile Method mTpGetRadius = null;
+    private static volatile Method mTpGetRadiusWeight = null;
+    private static volatile Method mTpGetCornerVer = null;
+    private static volatile Method mPropsSetMatrix = null;
+    private static volatile Method mPropsSetCrop = null;
+    private static volatile Method mPropsSetCorner3 = null;
+    private static volatile Method mPropsReparent = null;
+    private static volatile Method mPropsSetShow = null;
+    private static volatile Field fRatMode = null;
+    private static volatile Field fRatLeash = null;
+    private static volatile Field fRatTaskLeash = null;
+    private static volatile SurfaceControl sColdThumbAttachedSc = null;
+    private static volatile SurfaceControl sColdShowDirectParent = null;
+    private static volatile ValueAnimator sColdFadeAnim = null;
+    private static volatile Runnable sColdFadeStartRun = null;
+    private static volatile boolean sRthMirrorOk = false;
+    private static final ThreadLocal<Matrix> TL_THUMB_MAT = new ThreadLocal<Matrix>() {
+        @Override protected Matrix initialValue() { return new Matrix(); }
+    };
+    private static final ConcurrentHashMap<String, Drawable> sIconDrawableCache =
+            new ConcurrentHashMap<String, Drawable>();
 
     private static final WeakHashMap<View, float[]> sIconOut26 = new WeakHashMap<View, float[]>();
 
@@ -333,7 +411,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                     int active = computeWarpAndTilt(
                             p, rect.centerX(), rect.centerY(), sw, sh, isOpen, weight, out26);
 
-                    float iconCamDist = getScreenCamDist(sw, sh);
+                    float iconCamDist = Math.max(220f, Math.max(cw, ch) * 2.2f);
                     clipView.setCameraDistance(iconCamDist);
                     clipView.setPivotX(cw * 0.5f);
                     clipView.setPivotY(ch * 0.5f);
@@ -570,15 +648,15 @@ public class FoldHook implements IXposedHookLoadPackage {
                         } else {
                             sIconCloseRamping = false;
                         }
-                        if (Math.abs(iw - ih) > Math.max(8, Math.min(iw, ih) / 10)
-                                || (!isOpen && (nowNs - sLastFivIconNs) > 350_000_000L)) {
+                        if (Math.abs(iw - ih) > Math.max(8, Math.min(iw, ih) / 10)) {
                             float uW = Math.max(0f, Math.min(1f, (p - 0.38f) / 0.24f));
                             weight *= uW * uW * (3f - 2f * uW);
                         }
 
                         boolean wantM16 = (sMatrix4x4Supported && props != null);
                         float iconScale = curRect.height() / Math.max(1f, (float) ih);
-                        float invD = (-1.0f / getScreenCamDist(sw, sh)) * iconScale;
+                        float perspScale = Math.min(1f, iconScale * 2.2f + 0.28f);
+                        float invD = (-1.0f / getScreenCamDist(sw, sh)) * perspScale;
                         float pivX = iw * 0.5f;
                         float pivY = ih * 0.5f;
                         float[] warp24 = TL_WARP24.get();
@@ -651,6 +729,9 @@ public class FoldHook implements IXposedHookLoadPackage {
 
         // 3) Hook Animation Rate
         hookAnimationRate(cl);
+
+        // 3b) Hook HyperOS-style Instant Cold Launch via native ColorOS PreStart pipeline
+        hookInstantColdLaunch(cl);
 
         // 4) Hook TaskViewSimulator so navpill drag / Recents applies Warp + Matrix4x4 ONCE per frame
         try {
@@ -962,7 +1043,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                 }
             });
 
-            XposedBridge.log(TAG + ": Hooked v1.0.2 SmoothCore + RustFrame"
+            XposedBridge.log(TAG + ": Hooked v1.0.3 SmoothCore + RustFrame"
                     + (fMSurface == null ? " [WARN: mSurface=null]" : ""));
             Handler h = getMainHandler();
             if (h != null) {
@@ -998,7 +1079,7 @@ public class FoldHook implements IXposedHookLoadPackage {
         return 0.14f + 0.86f * smooth;
     }
 
-    private static void markSuppressOnTargets(Object remoteAnimTargets) {
+    private static void markSuppressOnTargets(Object remoteAnimTargets, boolean suppress) {
         if (remoteAnimTargets == null) return;
         try {
             if (fTargetsApps == null) {
@@ -1025,7 +1106,9 @@ public class FoldHook implements IXposedHookLoadPackage {
                             st.isIconSurface = sc.toString().contains("iconViewSurface");
                             sSurfaceState.put(sc, st);
                         }
-                        st.suppressThisTransition = true;
+                        if (!st.isIconSurface) {
+                            st.suppressThisTransition = suppress;
+                        }
                     }
                 }
             }
@@ -1033,14 +1116,35 @@ public class FoldHook implements IXposedHookLoadPackage {
     }
 
     private static void hookRecentsAndZoomGuards(ClassLoader cl) {
-        // 1) Suppress FoldMotion when tapping a card in Recent Apps
+        // 1) Distinguish Recent Apps card launches (suppress) from Workspace/Dock/Parallel icon launches (unsuppress)
         XC_MethodHook recentsLaunchHook = new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
+                sLastRecentsLaunchNs = System.nanoTime();
                 if (param.args == null) return;
                 for (int i = 0; i < param.args.length; i++) {
                     if (param.args[i] != null && param.args[i].getClass().getName().endsWith("RemoteAnimationTargets")) {
-                        markSuppressOnTargets(param.args[i]);
+                        markSuppressOnTargets(param.args[i], true);
+                    }
+                }
+            }
+        };
+        XC_MethodHook iconOrTaskLaunchHook = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (param.args == null || param.args.length < 1 || param.args[0] == null) return;
+                boolean isTaskView = param.args[0].getClass().getName().endsWith("TaskView");
+                if (isTaskView) {
+                    sLastRecentsLaunchNs = System.nanoTime();
+                } else {
+                    sLastIconLaunchNs = System.nanoTime();
+                    sSwipeGestureActive = false;
+                    sBreakOpenActive = false;
+                    sMotionPauseActive = false;
+                }
+                for (int i = 1; i < param.args.length; i++) {
+                    if (param.args[i] != null && param.args[i].getClass().getName().endsWith("RemoteAnimationTargets")) {
+                        markSuppressOnTargets(param.args[i], isTaskView);
                     }
                 }
             }
@@ -1052,6 +1156,17 @@ public class FoldHook implements IXposedHookLoadPackage {
         try {
             Class<?> c2 = cl.loadClass("com.android.launcher3.QuickstepTransitionManager");
             XposedBridge.hookAllMethods(c2, "composeRecentsLaunchAnimator", recentsLaunchHook);
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> h1 = cl.loadClass("com.android.launcher3.anim.OplusLauncherAppTransitionHelper");
+            XposedBridge.hookAllMethods(h1, "startAppLaunchWindowAnim", iconOrTaskLaunchHook);
+            XposedBridge.hookAllMethods(h1, "updateAppLaunchWindowAnim", iconOrTaskLaunchHook);
+            XposedBridge.hookAllMethods(h1, "startTaskViewLaunchWindowAnim", recentsLaunchHook);
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> h2 = cl.loadClass("com.android.launcher3.anim.OplusLauncherAppTransitionHelperV2");
+            XposedBridge.hookAllMethods(h2, "startAppLaunchWindowAnim", iconOrTaskLaunchHook);
+            XposedBridge.hookAllMethods(h2, "updateAppLaunchWindowAnim", iconOrTaskLaunchHook);
         } catch (Throwable ignored) {}
 
         // 2) Track SwipeUpHandler end target & Floating Window (ZoomWindow) transitions
@@ -1090,6 +1205,9 @@ public class FoldHook implements IXposedHookLoadPackage {
                 protected void beforeHookedMethod(MethodHookParam param) {
                     sZoomWindowPending = false;
                     sGestureTargetIsHome = true;
+                    sBreakOpenActive = false;
+                    sMotionPauseActive = false;
+                    sSwipeGestureActive = false;
                 }
             });
             XC_MethodHook zoomHook = new XC_MethodHook() {
@@ -1111,9 +1229,57 @@ public class FoldHook implements IXposedHookLoadPackage {
                     }
                 }
             });
+            XposedBridge.hookAllMethods(suhCls, "onGestureStarted", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    sSwipeGestureActive = true;
+                    sBreakOpenActive = false;
+                    sMotionPauseActive = false;
+                }
+            });
+            XposedBridge.hookAllMethods(suhCls, "createBreakAppOpenAnim", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    sSwipeGestureActive = true;
+                    sBreakOpenActive = true;
+                }
+            });
+            XC_MethodHook gestureEndReset = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    sSwipeGestureActive = false;
+                    sBreakOpenActive = false;
+                    sMotionPauseActive = false;
+                }
+            };
+            XposedBridge.hookAllMethods(suhCls, "onWindowAnimationEnd", gestureEndReset);
+            XposedBridge.hookAllMethods(suhCls, "cancelBreakOpenAnimIfNeeded", gestureEndReset);
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": [WARN] OplusBaseSwipeUpHandler hook failed: " + t.getMessage());
         }
+
+        try {
+            Class<?> mpCls = cl.loadClass("com.android.quickstep.AbsSwipeUpHandler$5");
+            XposedBridge.hookAllMethods(mpCls, "onMotionPauseDetected", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    sMotionPauseActive = true;
+                    sRecentsSettleUntilNs = Math.max(
+                            sRecentsSettleUntilNs, System.nanoTime() + 900_000_000L);
+                }
+            });
+            XposedBridge.hookAllMethods(mpCls, "onMotionPauseChanged", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Object p = (param.args != null && param.args.length > 0) ? param.args[0] : null;
+                    if (Boolean.TRUE.equals(p)) {
+                        sMotionPauseActive = true;
+                        sRecentsSettleUntilNs = Math.max(
+                                sRecentsSettleUntilNs, System.nanoTime() + 900_000_000L);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
 
         try {
             Class<?> floatUpdateCls = cl.loadClass(
@@ -1578,10 +1744,14 @@ public class FoldHook implements IXposedHookLoadPackage {
             cx = (fRect.width() > 1f) ? fRect.centerX() : (tx + sx * pivX);
             cy = (fRect.height() > 1f) ? fRect.centerY() : (ty + sy * pivY);
         } else {
-            // Suppress Recent Apps card launches (always start open at sx > 0.36f without TaskViewSimulator)
+            // Suppress Recent Apps card launches (always start open at sx > 0.36f without TaskViewSimulator),
+            // but never suppress genuine workspace/dock/parallel icon launches.
             if (!st.seenFirstFrame) {
                 st.seenFirstFrame = true;
-                if (!inTaskSim && delta >= 0f && sx > 0.36f && sx < 0.85f) {
+                boolean recentIconLaunch = (nowNs - sLastIconLaunchNs) <= 800_000_000L
+                        && sLastIconLaunchNs >= sLastRecentsLaunchNs;
+                if (!inTaskSim && !recentIconLaunch && delta >= 0f && sx > 0.36f && sx < 0.85f
+                        && !sColdPreStartActive && nowNs >= sPreStartHandoffUntilNs) {
                     st.suppressThisTransition = true;
                 }
             } else if (st.suppressThisTransition && !inTaskSim && delta > 0.008f && sx < 0.28f) {
@@ -1593,13 +1763,14 @@ public class FoldHook implements IXposedHookLoadPackage {
                 return;
             }
 
-            if (inTaskSim && !st.inNavpillSession) {
+            boolean inDragSession = inTaskSim || sBreakOpenActive || sMotionPauseActive;
+            if (inDragSession && !st.inNavpillSession) {
                 if (st.dir > 0f && st.curWeight > 0.06f) {
                     st.curWeight *= 0.62f;
                     if (st.curWeight <= 0.06f) {
                         st.inNavpillSession = true;
                         st.dir = -1f;
-                        st.holdSettled = false;
+                        st.holdSettled = sMotionPauseActive || (sBreakOpenActive && delta >= -0.005f);
                         st.holdAnchorSx = sx;
                         st.minSx = sx;
                         st.lastActiveDragNs = nowNs;
@@ -1607,7 +1778,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                 } else {
                     st.inNavpillSession = true;
                     st.dir = -1f;
-                    st.holdSettled = false;
+                    st.holdSettled = sMotionPauseActive;
                     st.holdAnchorSx = sx;
                     st.minSx = sx;
                     st.lastActiveDragNs = nowNs;
@@ -1617,13 +1788,13 @@ public class FoldHook implements IXposedHookLoadPackage {
             float holdWeight = 1f;
             if (st.inNavpillSession) {
                 st.dir = -1f;
-                if (inTaskSim) {
+                if (inDragSession) {
                     if (!st.holdSettled) {
-                        if (sx < st.minSx - 0.018f && sx > 0.44f) {
+                        if (!sMotionPauseActive && sx < st.minSx - 0.018f && sx > 0.44f) {
                             st.minSx = sx;
                             st.lastActiveDragNs = nowNs;
                         }
-                        if (nowNs < sRecentsSettleUntilNs || sZoomWindowPending) {
+                        if (sMotionPauseActive || nowNs < sRecentsSettleUntilNs || sZoomWindowPending) {
                             holdWeight = 0f;
                             st.holdSettled = true;
                             st.holdAnchorSx = sx;
@@ -1672,12 +1843,12 @@ public class FoldHook implements IXposedHookLoadPackage {
             if (p > 0.002f && p < maxActiveP && holdWeight > 0.01f) {
                 targetWeight = st.inNavpillSession ? (0.78f * holdWeight) : 1.0f;
             }
-            if (inTaskSim && !st.inNavpillSession && st.dir > 0f) {
+            if (inDragSession && !st.inNavpillSession && st.dir > 0f) {
                 targetWeight = 0f;
             }
 
-            if (inTaskSim || st.inNavpillSession) {
-                float smooth = inTaskSim ? 0.24f : 0.20f;
+            if (inDragSession || st.inNavpillSession) {
+                float smooth = inDragSession ? 0.24f : 0.20f;
                 if (st.curWeight < 0.20f && p > 0.12f && p < 0.90f && st.inNavpillSession) {
                     smooth = Math.min(smooth, 0.15f);
                 }
@@ -2033,7 +2204,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                 }
             }
 
-            FoldConfig.initInHookedApp(appCtx, getMainHandler());
+            FoldConfig.initInHookedApp(appCtx, getMainHandler(), XposedBridge.class.getClassLoader());
 
             if (!sRuntimeDiagLogged) {
                 sRuntimeDiagLogged = true;
@@ -2048,6 +2219,900 @@ public class FoldHook implements IXposedHookLoadPackage {
             }
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": [WARN] initRuntimeOnce err: " + t.getMessage());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // HyperOS-style Instant Cold Launch (via ColorOS 16 native PreStart engine)
+    // -------------------------------------------------------------------------
+
+    private static long computeColdPreStartHoldMs() {
+        float rate = Math.max(0.25f, FoldConfig.sAnimRate);
+        long scaled = Math.round(1400.0 / rate);
+        return Math.min(3500L, Math.max(2400L, scaled));
+    }
+
+    private static void cancelColdThumbFade() {
+        Runnable r = sColdFadeStartRun;
+        sColdFadeStartRun = null;
+        if (r != null) {
+            try {
+                Handler h = (sOplusMainHandler instanceof Handler) ? (Handler) sOplusMainHandler : getMainHandler();
+                if (h != null) {
+                    Handler.class.getMethod("removeCallbacks", Runnable.class).invoke(h, r);
+                }
+            } catch (Throwable ignored) {}
+        }
+        ValueAnimator va = sColdFadeAnim;
+        if (va != null) {
+            sColdFadeAnim = null;
+            try {
+                va.cancel();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void releaseColdThumbSurfaceNow() {
+        cancelColdThumbFade();
+        if (!sColdPreStartActive && !sColdPreStartPrepared) return;
+        sColdPreStartActive = false;
+        sColdPreStartPrepared = false;
+        sColdThumbAttachedSc = null;
+        sColdShowDirectParent = null;
+        if (mForceReleaseThumb != null) {
+            try {
+                mForceReleaseThumb.invoke(null);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void hookInstantColdLaunch(ClassLoader cl) {
+        try {
+            Class<?> thumbCls = cl.loadClass("com.android.launcher3.anim.ThumbSurfaceControlUtils");
+            mGetThumbSc = thumbCls.getMethod("getSAppThumbSurfaceControl");
+            mForceReleaseThumb = thumbCls.getMethod("forceReleaseThumbSurfaceIfNeeded");
+            mIsPreStartFromDown = thumbCls.getMethod("isPreStartFromDown");
+            fForceReleaseRunnable = findFieldInHierarchy(thumbCls, "forceReleaseThumbSurfaceRunnable");
+            // Fix OPPO race condition: if ACTION_UP already ran executePreStartRunnable() (setting
+            // isPreStartFromDown=false) while addPreStartRunnable's main-thread lambda was in queue,
+            // execute the runnable immediately instead of orphaning it in preStartRunnableList!
+            try {
+                XposedBridge.hookAllMethods(thumbCls, "addPreStartRunnable$lambda$9", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (!sColdPreStartPrepared || mIsPreStartFromDown == null) return;
+                        if (param.args == null || param.args.length < 1 || !(param.args[0] instanceof Runnable)) {
+                            return;
+                        }
+                        try {
+                            if (Boolean.FALSE.equals(mIsPreStartFromDown.invoke(null))) {
+                                ((Runnable) param.args[0]).run();
+                                param.setResult(null);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            } catch (Throwable ignored) {}
+            try {
+                Class<?> execCls = cl.loadClass("com.oplus.basecommon.thread.Executors");
+                Field fMainExec = execCls.getDeclaredField("MAIN_EXECUTOR");
+                fMainExec.setAccessible(true);
+                Object mainExec = fMainExec.get(null);
+                if (mainExec != null) {
+                    Object h = mainExec.getClass().getMethod("getHandler").invoke(mainExec);
+                    if (h instanceof Handler) {
+                        sOplusMainHandler = (Handler) h;
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            Class<?> helperV2Cls = cl.loadClass("com.android.launcher3.anim.OplusLauncherAppTransitionHelperV2");
+            try {
+                mHelperGetLauncher = helperV2Cls.getMethod("getMLauncher");
+            } catch (Throwable ignored) {}
+
+            Class<?> cbCls = cl.loadClass(
+                    "com.android.launcher3.anim.OplusLauncherAppTransitionHelperV2$CustomIOplusPreStartCallback");
+            fCallbackHelperRef = findFieldInHierarchy(cbCls, "oplusBaseAppTransitionHelperRef");
+            fCallbackPkg = findFieldInHierarchy(cbCls, "packageName");
+
+            // Cache RectTransformHelper + SurfaceProperties reparent/mirror methods
+            try {
+                Class<?> rthCls = cl.loadClass("com.android.quickstep.util.animation.RectTransformHelper");
+                Class<?> tpCls = cl.loadClass("com.android.quickstep.util.animation.RectTransformHelper$TransformParams");
+                Class<?> spCls = cl.loadClass("com.android.quickstep.util.SurfaceTransaction$SurfaceProperties");
+                Class<?> ratCls = cl.loadClass("com.android.systemui.shared.system.RemoteAnimationTargetCompat");
+                fRthAnimType = findFieldInHierarchy(rthCls, "mAnimType");
+                fRthClipRect = findFieldInHierarchy(rthCls, "mClipRect");
+                mRthUpdateCrop = rthCls.getMethod("updateWindowCropRect", tpCls, RectF.class);
+                mTpGetScale = tpCls.getMethod("getScale");
+                mTpGetX = tpCls.getMethod("getX");
+                mTpGetY = tpCls.getMethod("getY");
+                mTpGetAlpha = tpCls.getMethod("getAlpha");
+                mTpGetRadius = tpCls.getMethod("getRadius");
+                mTpGetRadiusWeight = tpCls.getMethod("getWindowRadiusWeight");
+                mTpGetCornerVer = tpCls.getMethod("getWindowCornerVersion");
+                mPropsSetMatrix = spCls.getMethod("setMatrix", Matrix.class);
+                mPropsSetCrop = spCls.getMethod("setWindowCrop", Rect.class);
+                mPropsSetCorner3 = spCls.getMethod("setCornerRadius", float.class, float.class, int.class);
+                try { mPropsReparent = spCls.getMethod("reparent", SurfaceControl.class); } catch (Throwable ignored) {}
+                try { mPropsSetLayer = spCls.getMethod("setLayer", int.class); } catch (Throwable ignored) {}
+                try { mPropsSetShow = spCls.getMethod("setShow"); } catch (Throwable ignored) {}
+                fRatMode = findFieldInHierarchy(ratCls, "mode");
+                fRatLeash = findFieldInHierarchy(ratCls, "leash");
+                fRatTaskLeash = findFieldInHierarchy(ratCls, "taskLeash");
+                sRthMirrorOk = (fRthClipRect != null && mRthUpdateCrop != null
+                        && mPropsSetMatrix != null && mPropsSetCrop != null && mPropsSetCorner3 != null);
+
+                // Reparent LauncherThumbSurface into the opening app's taskLeash/leash at z=-1
+                // inside the EXACT same SurfaceTransaction! That detaches it from Launcher's
+                // closing fade-out (alpha->0) and makes it inherit 100% of FoldMotion 3D warp,
+                // corners, crop, and scale directly from the opening app leash until the app draws!
+                XposedBridge.hookAllMethods(rthCls, "applySurfaceParams", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (!sColdPreStartActive || !sRthMirrorOk || mGetThumbSc == null || mForSurface == null) {
+                            return;
+                        }
+                        if (param.args == null || param.args.length < 6) return;
+                        Object tp = param.args[0];
+                        Object stObj = param.args[3];
+                        Object rectObj = param.args[5];
+                        if (tp == null || stObj == null || !(rectObj instanceof RectF)) return;
+                        try {
+                            if (fRthAnimType != null) {
+                                Object at = fRthAnimType.get(param.thisObject);
+                                if (at != null && !at.toString().contains("OPEN")) return;
+                            }
+                            Object scObj = mGetThumbSc.invoke(null);
+                            if (!(scObj instanceof SurfaceControl)) return;
+                            SurfaceControl thumbSc = (SurfaceControl) scObj;
+                            if (!thumbSc.isValid()) return;
+
+                            // Already attached to the opening app's animated leash: inherits all FoldMotion transforms!
+                            if (sColdThumbAttachedSc == thumbSc) return;
+
+                            if (param.args[1] instanceof Object[] && mPropsReparent != null && mPropsSetLayer != null) {
+                                Object[] arr = (Object[]) param.args[1];
+                                SurfaceControl animLeash = findOpeningAppParentSc(arr, false);
+                                SurfaceControl taskLeash = findOpeningAppParentSc(arr, true);
+                                if (taskLeash != null && taskLeash != animLeash) {
+                                    sColdShowDirectParent = taskLeash;
+                                }
+                                if (animLeash != null && attachColdThumbToParent(stObj, thumbSc, animLeash)) {
+                                    sColdThumbAttachedSc = thumbSc;
+                                    return;
+                                }
+                            }
+
+                            // Fallback: lockstep mirror if opening parent leash is unavailable
+                            mRthUpdateCrop.invoke(param.thisObject, tp, (RectF) rectObj);
+                            Object clipObj = fRthClipRect.get(param.thisObject);
+                            if (!(clipObj instanceof Rect)) return;
+                            Rect clip = (Rect) clipObj;
+
+                            float scale = ((Float) mTpGetScale.invoke(tp)).floatValue();
+                            float x = ((Float) mTpGetX.invoke(tp)).floatValue();
+                            float y = ((Float) mTpGetY.invoke(tp)).floatValue();
+                            float alpha = ((Float) mTpGetAlpha.invoke(tp)).floatValue();
+                            if (alpha <= 0f) return;
+
+                            Matrix mat = TL_THUMB_MAT.get();
+                            float[] mv = TL_M9.get();
+                            mv[0] = scale; mv[1] = 0f; mv[2] = x - clip.left * scale;
+                            mv[3] = 0f; mv[4] = scale; mv[5] = y;
+                            mv[6] = 0f; mv[7] = 0f; mv[8] = 1f;
+                            mat.setValues(mv);
+
+                            Object props = mForSurface.invoke(stObj, thumbSc);
+                            if (props == null) return;
+                            mPropsSetMatrix.invoke(props, mat);
+                            mPropsSetCrop.invoke(props, clip);
+                            if (mPropsSetAlpha != null) {
+                                mPropsSetAlpha.invoke(props, Float.valueOf(alpha));
+                            }
+                            float rad = ((Float) mTpGetRadius.invoke(tp)).floatValue();
+                            float rw = ((Float) mTpGetRadiusWeight.invoke(tp)).floatValue();
+                            int cv = ((Integer) mTpGetCornerVer.invoke(tp)).intValue();
+                            mPropsSetCorner3.invoke(props, Float.valueOf(rad), Float.valueOf(rw), Integer.valueOf(cv));
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + ": [WARN] RTH mirror hook failed: " + t.getMessage());
+            }
+
+            // 1) Capture tapped intent, icon drawable (already in RAM on UI thread!), launcher context,
+            //    and STRONG refs to MultiAnimatorSet + Runnable so ART GC cannot collect WeakReferences!
+            XposedBridge.hookAllMethods(helperV2Cls, "startIconSurfaceAnim", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    sColdPreStartPrepared = false;
+                    sColdThumbAttachedSc = null;
+                    sColdShowDirectParent = null;
+                    sPreStartIconRef = null;
+                    if (param.args == null || param.args.length < 4) return;
+                    Object intentObj = param.args[0];
+                    sPreStartAnimSetStrong = param.args[1];
+                    sPreStartRunnerStrong = param.args[3];
+                    sPreStartIntent = intentObj;
+                    sPreStartPkg = extractPackageFromIntent(intentObj);
+                    sPreStartCaptureMs = SystemClock.uptimeMillis();
+                    Context ctx = null;
+                    if (param.args[2] instanceof View) {
+                        View v = (View) param.args[2];
+                        ctx = v.getContext();
+                        Drawable icon = extractIconFromView(v);
+                        if (icon != null) {
+                            sPreStartIconRef = new WeakReference<Drawable>(icon);
+                        }
+                    }
+                    if (ctx == null && mHelperGetLauncher != null && param.thisObject != null) {
+                        try {
+                            Object l = mHelperGetLauncher.invoke(param.thisObject);
+                            if (l instanceof Context) ctx = (Context) l;
+                        } catch (Throwable ignored) {}
+                    }
+                    if (ctx != null) {
+                        sLauncherCtxRef = new WeakReference<Context>(ctx);
+                    }
+                }
+            });
+
+            // 1b) Parallel pre-paint: start painting LauncherThumbSurface IMMEDIATELY upon creation
+            //     in parallel with system_server IPC so preStartResult(false) flips in ~0ms!
+            XposedBridge.hookAllMethods(thumbCls, "createThumbSurface", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (!FoldConfig.sEnabled || !FoldConfig.sInstantLaunch) return;
+                    Object res = param.getResult();
+                    if (!(res instanceof SurfaceControl)) return;
+                    final SurfaceControl thumbSc = (SurfaceControl) res;
+                    if (!thumbSc.isValid()) return;
+                    final String pkg = sPreStartPkg;
+                    if (pkg == null || pkg.isEmpty() || "com.android.launcher".equals(pkg)) return;
+                    final Context ctx = (sLauncherCtxRef != null) ? sLauncherCtxRef.get() : null;
+                    if (ctx == null) return;
+                    final Object intentObj = sPreStartIntent;
+                    final Drawable viewIcon = (sPreStartIconRef != null) ? sPreStartIconRef.get() : null;
+
+                    synchronized (sPaintLock) {
+                        sPaintedThumbSc = null;
+                        sPaintedThumbOk = false;
+                        sPaintInProgress = true;
+                    }
+                    getSplashExecutor().execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            boolean ok = false;
+                            try {
+                                ok = drawColdPreStartSplash(thumbSc, ctx, intentObj, pkg, viewIcon);
+                            } catch (Throwable ignored) {
+                            } finally {
+                                synchronized (sPaintLock) {
+                                    sPaintedThumbSc = thumbSc;
+                                    sPaintedThumbOk = ok;
+                                    sPaintInProgress = false;
+                                    sPaintLock.notifyAll();
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            // 2) Guard mid-air PreStart -> real app handoff so FoldMotion never snaps flat
+            //    Re-arm delayed auto-release so splash card holds cleanly at fullscreen until app draws!
+            XposedBridge.hookAllMethods(helperV2Cls, "updateAppLaunchWindowAnim", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    sPreStartHandoffUntilNs = System.nanoTime() + 450_000_000L;
+                    if (sColdPreStartActive) {
+                        scheduleColdThumbAutoRelease();
+                    }
+                }
+            });
+            XposedBridge.hookAllMethods(helperV2Cls, "showAppWindowDirectly", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (sColdPreStartActive) {
+                        if (param.args != null && param.args.length >= 1 && param.args[0] instanceof Object[]) {
+                            sColdShowDirectParent = findOpeningAppParentSc((Object[]) param.args[0], true);
+                        }
+                        scheduleColdThumbAutoRelease();
+                    }
+                }
+            });
+
+            // 3) Intercept preStartResult(false) on cold launches: await parallel pre-paint & flip to true in ~0ms!
+            XposedBridge.hookAllMethods(cbCls, "preStartResult", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!FoldConfig.sEnabled || !FoldConfig.sInstantLaunch) return;
+                    if (param.args == null || param.args.length < 1) return;
+                    if (!Boolean.FALSE.equals(param.args[0])) return;
+                    if (mGetThumbSc == null) return;
+
+                    initRuntimeOnce();
+                    SurfaceControl thumbSc;
+                    try {
+                        Object obj = mGetThumbSc.invoke(null);
+                        if (!(obj instanceof SurfaceControl)) return;
+                        thumbSc = (SurfaceControl) obj;
+                        if (!thumbSc.isValid()) return;
+                    } catch (Throwable ignored) {
+                        return;
+                    }
+
+                    String pkg = null;
+                    try {
+                        if (fCallbackPkg != null) {
+                            Object p = fCallbackPkg.get(param.thisObject);
+                            if (p instanceof String) pkg = (String) p;
+                        }
+                    } catch (Throwable ignored) {}
+                    if (pkg == null || pkg.isEmpty() || "com.android.launcher".equals(pkg)) return;
+
+                    boolean drawn = false;
+                    synchronized (sPaintLock) {
+                        long deadline = SystemClock.uptimeMillis() + 60L;
+                        while (sPaintInProgress && sPaintedThumbSc != thumbSc) {
+                            long rem = deadline - SystemClock.uptimeMillis();
+                            if (rem <= 0L) break;
+                            try {
+                                sPaintLock.wait(rem);
+                            } catch (InterruptedException ignored) {
+                                break;
+                            }
+                        }
+                        if (sPaintedThumbSc == thumbSc && sPaintedThumbOk) {
+                            drawn = true;
+                        }
+                    }
+
+                    if (!drawn) {
+                        Context ctx = (sLauncherCtxRef != null) ? sLauncherCtxRef.get() : null;
+                        if (ctx == null && fCallbackHelperRef != null && mHelperGetLauncher != null) {
+                            try {
+                                Object ref = fCallbackHelperRef.get(param.thisObject);
+                                if (ref instanceof WeakReference) {
+                                    Object helper = ((WeakReference<?>) ref).get();
+                                    if (helper != null) {
+                                        Object l = mHelperGetLauncher.invoke(helper);
+                                        if (l instanceof Context) ctx = (Context) l;
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                        if (ctx != null) {
+                            Object intentObj = null;
+                            Drawable viewIcon = null;
+                            if (pkg.equals(sPreStartPkg)
+                                    && (SystemClock.uptimeMillis() - sPreStartCaptureMs) < 1000L) {
+                                intentObj = sPreStartIntent;
+                                viewIcon = (sPreStartIconRef != null) ? sPreStartIconRef.get() : null;
+                            }
+                            drawn = drawColdPreStartSplash(thumbSc, ctx, intentObj, pkg, viewIcon);
+                        }
+                    }
+
+                    if (drawn) {
+                        sColdPreStartPrepared = true;
+                        param.args[0] = Boolean.TRUE;
+                    }
+                }
+            });
+
+            // 4) Promote prepared -> active only when PreStart animation actually starts showing
+            XposedBridge.hookAllMethods(thumbCls, "showThumbSurface", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (Boolean.TRUE.equals(param.getResult()) && sColdPreStartPrepared) {
+                        cancelColdThumbFade();
+                        sColdPreStartActive = true;
+                        sColdPreStartShowMs = SystemClock.uptimeMillis();
+                        sColdPreStartPrepared = false;
+                        sColdThumbAttachedSc = null;
+                        sColdShowDirectParent = null;
+                    }
+                }
+            });
+
+            // 5) Keep LauncherThumbSurface alive across BOTH mid-flight swap (needApply==false)
+            //    and showAppWindowDirectly/onAnimationEnd (needApply==true) during active cold hold
+            //    window so bufferless cold apps (e.g. Phone) never flash the homescreen before drawing!
+            XposedBridge.hookAllMethods(thumbCls, "removeThumbSurfaceIfNeeded", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!sColdPreStartActive) return;
+                    long elapsed = SystemClock.uptimeMillis() - sColdPreStartShowMs;
+                    long holdMs = computeColdPreStartHoldMs();
+                    if (elapsed >= 0L && elapsed < holdMs) {
+                        if (param.args != null && param.args.length >= 3 && Boolean.TRUE.equals(param.args[2])) {
+                            snapColdThumbFullscreen(param.args[1]);
+                            scheduleColdThumbAutoRelease();
+                        }
+                        param.setResult(null);
+                    }
+                }
+
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (sColdPreStartActive) {
+                        long elapsed = SystemClock.uptimeMillis() - sColdPreStartShowMs;
+                        if (elapsed >= 0L && elapsed < computeColdPreStartHoldMs()) {
+                            return;
+                        }
+                    }
+                    sColdPreStartActive = false;
+                    sColdPreStartPrepared = false;
+                    sColdThumbAttachedSc = null;
+                    sColdShowDirectParent = null;
+                    sPreStartAnimSetStrong = null;
+                    sPreStartRunnerStrong = null;
+                }
+            });
+
+            XposedBridge.hookAllMethods(thumbCls, "forceReleaseThumbSurfaceIfNeeded", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    cancelColdThumbFade();
+                    sColdPreStartActive = false;
+                    sColdPreStartPrepared = false;
+                    sColdThumbAttachedSc = null;
+                    sColdShowDirectParent = null;
+                    sPreStartAnimSetStrong = null;
+                    sPreStartRunnerStrong = null;
+                }
+            });
+
+            // 6) Extend delayed thumb release timeout during slow cold launch / slow-mo playback
+            XposedBridge.hookAllMethods(thumbCls, "forceReleaseThumbSurfaceDelayed", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (sColdPreStartActive) {
+                        scheduleColdThumbAutoRelease();
+                    }
+                }
+            });
+
+            // 7) Keep ColorOS's <1200ms fullscreen splash hold synced across onAnimationEnd
+            //    even after startIconLaunchAnimator resets lastPreStartAppTimeMillis to 0!
+            try {
+                Class<?> tsCls = cl.loadClass("com.android.systemui.shared.system.AnimSeqTimeStamp");
+                XposedBridge.hookAllMethods(tsCls, "getTimeGapToLastPreStartAppTime", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (!sColdPreStartActive) return;
+                        long elapsed = SystemClock.uptimeMillis() - sColdPreStartShowMs;
+                        long holdMs = computeColdPreStartHoldMs();
+                        if (elapsed >= 0L && elapsed < holdMs) {
+                            param.setResult(Long.valueOf(1000L));
+                        }
+                    }
+                });
+            } catch (Throwable ignored) {}
+
+            // 7b) Stage 3 landing handoff: when the opening spring reaches 100% (onAnimationEnd),
+            //     transition-leash is about to be destroyed by system_server. Move thumbSc from
+            //     animated leash -> persistent taskLeash (z=Integer.MAX_VALUE, fullscreen) so cold
+            //     apps that have not drawn their first frame yet still never flash the homescreen,
+            //     then crossfade alpha 1->0 smoothly into the real app window!
+            try {
+                Class<?> endCls = cl.loadClass("com.android.launcher3.anim.OplusLauncherAppTransitionHelper$startAppLaunchWindowAnim$9");
+                XposedBridge.hookAllMethods(endCls, "onAnimationEnd", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (!sColdPreStartActive) return;
+                        handoffColdThumbToTaskLeashNow();
+                        scheduleColdThumbAutoRelease();
+                    }
+                });
+            } catch (Throwable ignored) {}
+
+            // 8) Clean teardown when returning to Launcher (onResume / app close)
+            try {
+                Class<?> bqlCls = cl.loadClass("com.android.launcher3.BaseQuickstepLauncher");
+                XposedBridge.hookAllMethods(bqlCls, "onResume", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (sColdPreStartActive) {
+                            releaseColdThumbSurfaceNow();
+                        }
+                    }
+                });
+            } catch (Throwable ignored) {}
+            try {
+                Class<?> qtmCls = cl.loadClass("com.android.launcher3.OplusQuickstepTransitionManagerImpl");
+                XposedBridge.hookAllMethods(qtmCls, "startAppCloseAnimator", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        releaseColdThumbSurfaceNow();
+                    }
+                });
+            } catch (Throwable ignored) {}
+
+            XposedBridge.log(TAG + ": Instant Cold Launch hooked (mirror=" + sRthMirrorOk + ", reparent=" + (mPropsReparent != null) + ")");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": [WARN] Instant Cold Launch hook failed: " + t.getMessage());
+        }
+    }
+
+    private static void startColdThumbFadeOut(final SurfaceControl thumbSc) {
+        if (thumbSc == null || !thumbSc.isValid()) return;
+        Handler h = (sOplusMainHandler instanceof Handler) ? (Handler) sOplusMainHandler : getMainHandler();
+        if (h == null) return;
+        cancelColdThumbFade();
+        float rate = Math.max(0.45f, Math.min(1.5f, FoldConfig.sAnimRate));
+        long delayMs = Math.min(160L, Math.max(70L, Math.round(75.0 / rate)));
+        final long durMs = Math.min(340L, Math.max(150L, Math.round(170.0 / rate)));
+        final Runnable startFade = new Runnable() {
+            @Override
+            public void run() {
+                if (sColdFadeStartRun != this || !sColdPreStartActive || !thumbSc.isValid()) return;
+                sColdFadeStartRun = null;
+                final ValueAnimator va = ValueAnimator.ofFloat(1f, 0f);
+                va.setDuration(durMs);
+                va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                    @Override
+                    public void onAnimationUpdate(ValueAnimator anim) {
+                        if (!sColdPreStartActive || sColdFadeAnim != va || !thumbSc.isValid()) {
+                            anim.cancel();
+                            return;
+                        }
+                        float a = ((Float) anim.getAnimatedValue()).floatValue();
+                        SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
+                        try {
+                            tx.setAlpha(thumbSc, a);
+                            tx.apply();
+                        } catch (Throwable ignored) {
+                        } finally {
+                            tx.close();
+                        }
+                    }
+                });
+                va.addListener(new android.animation.AnimatorListenerAdapter() {
+                    @Override
+                    public void onAnimationEnd(android.animation.Animator animation) {
+                        if (sColdFadeAnim == va) {
+                            sColdFadeAnim = null;
+                            releaseColdThumbSurfaceNow();
+                        }
+                    }
+                });
+                sColdFadeAnim = va;
+                va.start();
+            }
+        };
+        sColdFadeStartRun = startFade;
+        h.postDelayed(startFade, delayMs);
+    }
+
+    private static void handoffColdThumbToTaskLeashNow() {
+        SurfaceControl taskLeash = sColdShowDirectParent;
+        if (taskLeash == null || !taskLeash.isValid() || mGetThumbSc == null) return;
+        try {
+            Object scObj = mGetThumbSc.invoke(null);
+            if (!(scObj instanceof SurfaceControl)) return;
+            SurfaceControl thumbSc = (SurfaceControl) scObj;
+            if (!thumbSc.isValid()) return;
+            SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
+            try {
+                tx.reparent(thumbSc, taskLeash);
+                try {
+                    SurfaceControl.Transaction.class
+                            .getMethod("setLayer", SurfaceControl.class, int.class)
+                            .invoke(tx, thumbSc, Integer.valueOf(Integer.MAX_VALUE));
+                } catch (Throwable ignored) {}
+                tx.setMatrix(thumbSc, 1f, 0f, 0f, 1f);
+                tx.setPosition(thumbSc, 0f, 0f);
+                tx.setWindowCrop(thumbSc, Math.max(1, Math.round(sScreenW)), Math.max(1, Math.round(sScreenH)));
+                tx.setCornerRadius(thumbSc, 0f);
+                tx.setAlpha(thumbSc, 1f);
+                tx.show(thumbSc);
+                tx.apply();
+            } finally {
+                tx.close();
+            }
+            startColdThumbFadeOut(thumbSc);
+        } catch (Throwable ignored) {}
+    }
+
+    private static SurfaceControl findOpeningAppParentSc(Object[] targets, boolean preferTaskLeash) {
+        if (targets == null || fRatMode == null || fRatLeash == null) return null;
+        SurfaceControl fallback = null;
+        for (int i = 0; i < targets.length; i++) {
+            Object t = targets[i];
+            if (t == null) continue;
+            try {
+                if (fRatMode.getInt(t) != 0) continue; // MODE_OPENING = 0
+                SurfaceControl leash = null;
+                SurfaceControl taskLeash = null;
+                Object l = fRatLeash.get(t);
+                if (l instanceof SurfaceControl && ((SurfaceControl) l).isValid()) {
+                    leash = (SurfaceControl) l;
+                }
+                if (fRatTaskLeash != null) {
+                    Object tl = fRatTaskLeash.get(t);
+                    if (tl instanceof SurfaceControl && ((SurfaceControl) tl).isValid()) {
+                        taskLeash = (SurfaceControl) tl;
+                    }
+                }
+                if (preferTaskLeash) {
+                    if (taskLeash != null) return taskLeash;
+                    if (leash != null) fallback = leash;
+                } else {
+                    if (leash != null) return leash;
+                    if (taskLeash != null) fallback = taskLeash;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return fallback;
+    }
+
+    private static boolean attachColdThumbToParent(Object surfaceTxObj, SurfaceControl thumbSc, SurfaceControl parentSc) {
+        if (surfaceTxObj == null || thumbSc == null || parentSc == null
+                || mForSurface == null || mPropsReparent == null || mPropsSetLayer == null) {
+            return false;
+        }
+        try {
+            Object props = mForSurface.invoke(surfaceTxObj, thumbSc);
+            if (props == null) return false;
+            mPropsReparent.invoke(props, parentSc);
+            mPropsSetLayer.invoke(props, Integer.valueOf(Integer.MAX_VALUE));
+            Matrix mat = TL_THUMB_MAT.get();
+            float[] mv = TL_M9.get();
+            mv[0] = 1f; mv[1] = 0f; mv[2] = 0f;
+            mv[3] = 0f; mv[4] = 1f; mv[5] = 0f;
+            mv[6] = 0f; mv[7] = 0f; mv[8] = 1f;
+            mat.setValues(mv);
+            mPropsSetMatrix.invoke(props, mat);
+            mPropsSetCrop.invoke(props, new Rect(0, 0, Math.max(1, Math.round(sScreenW)), Math.max(1, Math.round(sScreenH))));
+            if (mPropsSetAlpha != null) {
+                mPropsSetAlpha.invoke(props, Float.valueOf(1f));
+            }
+            mPropsSetCorner3.invoke(props, Float.valueOf(0f), Float.valueOf(0f), Integer.valueOf(0));
+            if (mPropsSetShow != null) {
+                mPropsSetShow.invoke(props);
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void snapColdThumbFullscreen(Object surfaceTxObj) {
+        if (surfaceTxObj == null || !sRthMirrorOk || mGetThumbSc == null || mForSurface == null) return;
+        try {
+            Object scObj = mGetThumbSc.invoke(null);
+            if (!(scObj instanceof SurfaceControl)) return;
+            SurfaceControl thumbSc = (SurfaceControl) scObj;
+            if (!thumbSc.isValid()) return;
+            SurfaceControl parentSc = sColdShowDirectParent;
+            if (parentSc != null && parentSc.isValid()) {
+                if (attachColdThumbToParent(surfaceTxObj, thumbSc, parentSc)) {
+                    sColdThumbAttachedSc = thumbSc;
+                    return;
+                }
+            }
+            Object props = mForSurface.invoke(surfaceTxObj, thumbSc);
+            if (props == null) return;
+            Matrix mat = TL_THUMB_MAT.get();
+            float[] mv = TL_M9.get();
+            mv[0] = 1f; mv[1] = 0f; mv[2] = 0f;
+            mv[3] = 0f; mv[4] = 1f; mv[5] = 0f;
+            mv[6] = 0f; mv[7] = 0f; mv[8] = 1f;
+            mat.setValues(mv);
+            mPropsSetMatrix.invoke(props, mat);
+            mPropsSetCrop.invoke(props, new Rect(0, 0, Math.max(1, Math.round(sScreenW)), Math.max(1, Math.round(sScreenH))));
+            if (mPropsSetAlpha != null) {
+                mPropsSetAlpha.invoke(props, Float.valueOf(1f));
+            }
+            mPropsSetCorner3.invoke(props, Float.valueOf(0f), Float.valueOf(0f), Integer.valueOf(0));
+        } catch (Throwable ignored) {}
+    }
+
+    private static void scheduleColdThumbAutoRelease() {
+        if (fForceReleaseRunnable == null || sOplusMainHandler == null) return;
+        try {
+            Object rObj = fForceReleaseRunnable.get(null);
+            if (rObj instanceof Runnable) {
+                Runnable r = (Runnable) rObj;
+                long holdMs = computeColdPreStartHoldMs();
+                try {
+                    Handler.class.getMethod("removeCallbacks", Runnable.class)
+                            .invoke(sOplusMainHandler, r);
+                } catch (Throwable ignored) {}
+                sOplusMainHandler.postDelayed(r, holdMs);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static java.util.concurrent.ExecutorService getSplashExecutor() {
+        java.util.concurrent.ExecutorService ex = sSplashExecutor;
+        if (ex == null) {
+            synchronized (sPaintLock) {
+                ex = sSplashExecutor;
+                if (ex == null) {
+                    ex = java.util.concurrent.Executors.newSingleThreadExecutor();
+                    sSplashExecutor = ex;
+                }
+            }
+        }
+        return ex;
+    }
+
+    private static Drawable extractIconFromView(View v) {
+        if (v == null) return null;
+        try {
+            // Fast path: BubbleTextView / TextView compound top drawable (already loaded in RAM!)
+            Method mComp = v.getClass().getMethod("getCompoundDrawables");
+            Object res = mComp.invoke(v);
+            if (res instanceof Drawable[]) {
+                Drawable[] arr = (Drawable[]) res;
+                if (arr.length > 1 && arr[1] != null) return cloneDrawableSafe(arr[1]);
+                for (int i = 0; i < arr.length; i++) {
+                    if (arr[i] != null) return cloneDrawableSafe(arr[i]);
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            // Alternate BubbleTextView getter: getIcon()
+            Method mIcon = v.getClass().getMethod("getIcon");
+            Object res = mIcon.invoke(v);
+            if (res instanceof Drawable) return cloneDrawableSafe((Drawable) res);
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static Drawable cloneDrawableSafe(Drawable d) {
+        if (d == null) return null;
+        try {
+            Object cs = d.getClass().getMethod("getConstantState").invoke(d);
+            if (cs != null) {
+                Object nd = cs.getClass().getMethod("newDrawable").invoke(cs);
+                if (nd instanceof Drawable) return (Drawable) nd;
+            }
+        } catch (Throwable ignored) {}
+        return d;
+    }
+
+    private static String extractPackageFromIntent(Object intentObj) {
+        if (intentObj == null) return null;
+        try {
+            Object comp = intentObj.getClass().getMethod("getComponent").invoke(intentObj);
+            if (comp instanceof ComponentName) {
+                String p = ((ComponentName) comp).getPackageName();
+                if (p != null && !p.isEmpty()) return p;
+            }
+            Object p = intentObj.getClass().getMethod("getPackage").invoke(intentObj);
+            if (p instanceof String && !((String) p).isEmpty()) return (String) p;
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static void initSurfaceApisOnce() {
+        if (sSurfaceApiInit) return;
+        sSurfaceApiInit = true;
+        try {
+            Class<?> surfCls = Class.forName("android.view.Surface");
+            ctorSurfaceFromSc = surfCls.getConstructor(SurfaceControl.class);
+            try {
+                mSurfaceLockHwCanvas = surfCls.getMethod("lockHardwareCanvas");
+            } catch (Throwable ignored) {
+                mSurfaceLockHwCanvas = null;
+            }
+            mSurfaceLockCanvas = surfCls.getMethod("lockCanvas", Rect.class);
+            mSurfaceUnlockAndPost = surfCls.getMethod("unlockCanvasAndPost", Canvas.class);
+            mSurfaceRelease = surfCls.getMethod("release");
+            mCanvasGetWidth = Canvas.class.getMethod("getWidth");
+            mCanvasGetHeight = Canvas.class.getMethod("getHeight");
+            sSurfaceApiOk = true;
+        } catch (Throwable t) {
+            sSurfaceApiOk = false;
+            XposedBridge.log(TAG + ": [WARN] Surface canvas API unavailable: " + t.getMessage());
+        }
+    }
+
+    private static boolean drawColdPreStartSplash(
+            SurfaceControl thumbSc, Context ctx, Object intentObj, String pkg, Drawable viewIcon) {
+        initSurfaceApisOnce();
+        if (!sSurfaceApiOk || thumbSc == null || !thumbSc.isValid()) return false;
+
+        boolean isDark = false;
+        try {
+            Resources res = ctx.getResources();
+            if (res != null && res.getConfiguration() != null) {
+                isDark = (res.getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                        == Configuration.UI_MODE_NIGHT_YES;
+            }
+        } catch (Throwable ignored) {}
+        int bgColor = isDark ? 0xFF101012 : 0xFFFFFFFF;
+
+        Drawable icon = viewIcon;
+        if (icon == null) {
+            icon = sIconDrawableCache.get(pkg);
+        }
+        if (icon == null) {
+            try {
+                PackageManager pm = ctx.getPackageManager();
+                if (pm != null) {
+                    ComponentName comp = null;
+                    if (intentObj != null) {
+                        try {
+                            Object c = intentObj.getClass().getMethod("getComponent").invoke(intentObj);
+                            if (c instanceof ComponentName) comp = (ComponentName) c;
+                        } catch (Throwable ignored) {}
+                    }
+                    if (comp != null) {
+                        try { icon = pm.getActivityIcon(comp); } catch (Throwable ignored) {}
+                    }
+                    if (icon == null) {
+                        try { icon = pm.getApplicationIcon(pkg); } catch (Throwable ignored) {}
+                    }
+                    if (icon != null) {
+                        if (sIconDrawableCache.size() > 80) sIconDrawableCache.clear();
+                        sIconDrawableCache.put(pkg, icon);
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        Object surface = null;
+        Canvas canvas = null;
+        try {
+            surface = ctorSurfaceFromSc.newInstance(thumbSc);
+            // lockHardwareCanvas natively supports HARDWARE bitmaps from BubbleTextView icons
+            if (mSurfaceLockHwCanvas != null) {
+                try {
+                    canvas = (Canvas) mSurfaceLockHwCanvas.invoke(surface);
+                } catch (Throwable ignored) {
+                    canvas = null;
+                }
+            }
+            if (canvas == null) {
+                canvas = (Canvas) mSurfaceLockCanvas.invoke(surface, new Object[]{null});
+            }
+            if (canvas == null) return false;
+
+            int w = Math.max(1, Math.round(sScreenW));
+            int h = Math.max(1, Math.round(sScreenH));
+            try {
+                int cw = ((Integer) mCanvasGetWidth.invoke(canvas)).intValue();
+                int ch = ((Integer) mCanvasGetHeight.invoke(canvas)).intValue();
+                if (cw > 0 && ch > 0) {
+                    w = cw;
+                    h = ch;
+                }
+            } catch (Throwable ignored) {}
+
+            canvas.drawColor(bgColor);
+            if (icon != null) {
+                try {
+                    Rect prevBounds = icon.copyBounds();
+                    int iconSize = Math.round(Math.min(w, h) * 0.25f);
+                    int left = (w - iconSize) / 2;
+                    int top = (h - iconSize) / 2;
+                    icon.setBounds(left, top, left + iconSize, top + iconSize);
+                    icon.draw(canvas);
+                    if (prevBounds != null && !prevBounds.isEmpty()) {
+                        icon.setBounds(prevBounds);
+                    }
+                } catch (Throwable ignored) {}
+            }
+            mSurfaceUnlockAndPost.invoke(surface, canvas);
+            canvas = null;
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": [WARN] Cold splash draw err=" + t + " cause=" + t.getCause());
+            if (surface != null && canvas != null) {
+                try { mSurfaceUnlockAndPost.invoke(surface, canvas); } catch (Throwable ignored) {}
+            }
+            return false;
+        } finally {
+            if (surface != null) {
+                try { mSurfaceRelease.invoke(surface); } catch (Throwable ignored) {}
+            }
         }
     }
 }
