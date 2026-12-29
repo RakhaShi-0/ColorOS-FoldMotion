@@ -110,6 +110,8 @@ public class FoldHook implements IXposedHookLoadPackage {
     private static volatile Field fMSurface = null;
     private static volatile Field fPropsOuter = null;
     private static volatile Field fTxMTransaction = null;
+    private static volatile Field fScNativeObject = null;
+    private static volatile Field fTxNativeObject = null;
 
     private static volatile float sScreenW = 1080f;
     private static volatile float sScreenH = 2408f;
@@ -167,8 +169,59 @@ public class FoldHook implements IXposedHookLoadPackage {
     private static volatile boolean sWinCfgMethodsProbed = false;
     private static volatile int sDisplayRot = 0;
     private static volatile Method mDispGetRotation = null;
-    private static volatile WeakReference<Object> sLastSeededQtm9Ref = null;
+    private static final SurfStateRing.Qtm9Ring sQtm9Ring = new SurfStateRing.Qtm9Ring();
     private static final ThreadLocal<Object[]> TL_CURRENT_RTH_TARGETS = new ThreadLocal<Object[]>();
+
+    private static long extractScPtr(SurfaceControl sc) {
+        if (sc == null || !sc.isValid()) return 0L;
+        try {
+            Field f = fScNativeObject;
+            if (f == null) {
+                f = findFieldInHierarchy(SurfaceControl.class, "mNativeObject");
+                if (f == null) return 0L;
+                fScNativeObject = f;
+            }
+            return f.getLong(sc);
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
+    private static long extractTxPtr(Object txOrSt) {
+        if (txOrSt == null) return 0L;
+        try {
+            SurfaceControl.Transaction tx = (txOrSt instanceof SurfaceControl.Transaction)
+                    ? (SurfaceControl.Transaction) txOrSt
+                    : getNativeTx(txOrSt);
+            if (tx == null) return 0L;
+            Field f = fTxNativeObject;
+            if (f == null) {
+                f = findFieldInHierarchy(SurfaceControl.Transaction.class, "mNativeObject");
+                if (f == null) return 0L;
+                fTxNativeObject = f;
+            }
+            return f.getLong(tx);
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
+    private static long extractTxPtrFromProps(Object props) {
+        if (props == null) return 0L;
+        try {
+            SurfaceControl.Transaction tx = getNativeTxFromProps(props);
+            if (tx == null) return 0L;
+            Field f = fTxNativeObject;
+            if (f == null) {
+                f = findFieldInHierarchy(SurfaceControl.Transaction.class, "mNativeObject");
+                if (f == null) return 0L;
+                fTxNativeObject = f;
+            }
+            return f.getLong(tx);
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
 
     private static volatile Handler sMainHandler = null;
 
@@ -575,14 +628,6 @@ public class FoldHook implements IXposedHookLoadPackage {
 
     private static final WeakHashMap<View, float[]> sIconOut26 = new WeakHashMap<View, float[]>();
 
-    private static final class SpringClock {
-        long lastRealMs = 0L;
-        long virtualMs = 0L;
-        double fracRem = 0.0;
-    }
-    private static final WeakHashMap<Object, SpringClock> sSpringClocks =
-            new WeakHashMap<Object, SpringClock>();
-
     private static final ThreadLocal<Integer> TL_IN_CLOSE_TRANS = new ThreadLocal<Integer>() {
         @Override protected Integer initialValue() { return Integer.valueOf(0); }
     };
@@ -688,7 +733,10 @@ public class FoldHook implements IXposedHookLoadPackage {
             return;
         }
         if (ilu != null) {
-            sActiveCloseIlu = new WeakReference<Object>(ilu);
+            WeakReference<Object> prevIluRef = sActiveCloseIlu;
+            if (prevIluRef == null || prevIluRef.get() != ilu) {
+                sActiveCloseIlu = new WeakReference<Object>(ilu);
+            }
         }
         if (sCloseSessionStartNs == 0L) {
             sCloseSessionStartNs = nowNs;
@@ -860,62 +908,56 @@ public class FoldHook implements IXposedHookLoadPackage {
         boolean lastWasOpen = true;
         WeakReference<SurfaceControl> scRef;
         Runnable watchdogTask;
+        long winLastCropNs = 0L;
+        long winFadeStartNs = 0L;
+        long winVisibleStartNs = 0L;
+        long winOpaqueNs = 0L;
+        float winLastAlpha = 0f;
+        long winAlphaSetNs = 0L;
+        float winCloseAlpha = 1f;
+        long winCloseAlphaNs = 0L;
+        float lastCx = 0f;
+        float lastCy = 0f;
+        float lastOpenSx = 0f;
     }
 
+    private static final SurfStateRing<SurfState> sSurfaceRing = new SurfStateRing<SurfState>(32);
     private static final WeakHashMap<SurfaceControl, SurfState> sSurfaceState =
             new WeakHashMap<SurfaceControl, SurfState>();
-    private static volatile SurfaceControl sCacheSc0 = null, sCacheSc1 = null, sCacheSc2 = null, sCacheSc3 = null;
-    private static volatile SurfState sCacheSt0 = null, sCacheSt1 = null, sCacheSt2 = null, sCacheSt3 = null;
-    private static int sCacheNext = 0;
-
-    private static volatile WeakReference<SurfaceControl> sLastIconFxScRef = null;
-    private static volatile boolean sLastIconTilted = false;
-    private static volatile boolean sLastIconWarped = false;
-
-    private static SurfState lookupCachedSurfState(SurfaceControl sc) {
-        if (sc == sCacheSc0) return sCacheSt0;
-        if (sc == sCacheSc1) return sCacheSt1;
-        if (sc == sCacheSc2) return sCacheSt2;
-        if (sc == sCacheSc3) return sCacheSt3;
-        return null;
-    }
-
-    private static void cacheSurfState(SurfaceControl sc, SurfState st) {
-        int slot = (sCacheNext++) & 3;
-        switch (slot) {
-            case 0: sCacheSt0 = st; sCacheSc0 = sc; break;
-            case 1: sCacheSt1 = st; sCacheSc1 = sc; break;
-            case 2: sCacheSt2 = st; sCacheSc2 = sc; break;
-            default: sCacheSt3 = st; sCacheSc3 = sc; break;
-        }
-    }
 
     private static SurfState getSurfState(SurfaceControl sc) {
         if (sc == null) return null;
-        SurfState fast = lookupCachedSurfState(sc);
-        if (fast != null) {
-            return fast;
+        long scPtr = extractScPtr(sc);
+        if (scPtr != 0L) {
+            return sSurfaceRing.getFast(scPtr, sc);
         }
-        SurfState st;
         synchronized (sSurfaceState) {
-            st = sSurfaceState.get(sc);
+            return sSurfaceState.get(sc);
         }
-        if (st != null) {
-            cacheSurfState(sc, st);
-        }
-        return st;
     }
 
     private static SurfState getOrCreateSurfState(
-            SurfaceControl sc, float initPrevSx, float initDir, boolean applyDir) {
+            final SurfaceControl sc, final float initPrevSx, final float initDir, final boolean applyDir) {
         if (sc == null) return null;
-        SurfState fast = lookupCachedSurfState(sc);
-        if (fast != null) {
-            return fast;
+        long scPtr = extractScPtr(sc);
+        if (scPtr != 0L) {
+            SurfState fast = sSurfaceRing.getFast(scPtr, sc);
+            if (fast != null) {
+                return fast;
+            }
+            return sSurfaceRing.putOrGet(scPtr, sc, new SurfStateRing.Factory<SurfState>() {
+                @Override
+                public SurfState create() {
+                    SurfState st = new SurfState();
+                    st.prevSx = initPrevSx;
+                    if (applyDir) st.dir = initDir;
+                    st.isIconSurface = sc.toString().contains("iconViewSurface");
+                    return st;
+                }
+            });
         }
-        SurfState st;
         synchronized (sSurfaceState) {
-            st = sSurfaceState.get(sc);
+            SurfState st = sSurfaceState.get(sc);
             if (st == null) {
                 st = new SurfState();
                 st.prevSx = initPrevSx;
@@ -923,29 +965,93 @@ public class FoldHook implements IXposedHookLoadPackage {
                 st.isIconSurface = sc.toString().contains("iconViewSurface");
                 sSurfaceState.put(sc, st);
             }
+            return st;
         }
-        cacheSurfState(sc, st);
-        return st;
     }
 
     private static void resetIconLayerEffectsIfNeeded(Object tx, Object props, SurfaceControl sc) {
-        SurfaceControl prevFx = (sLastIconFxScRef != null) ? sLastIconFxScRef.get() : null;
-        if (prevFx != sc) {
+        if (sc == null) return;
+        SurfState st = getSurfState(sc);
+        if (st == null || (!st.isTilted && !st.isWarped)) {
             return;
         }
-        if (sLastIconTilted) {
-            if (sMatrix4x4Supported && props != null) {
-                invokeSetMatrix4x4(props, IDENTITY_16);
-            }
-            sLastIconTilted = false;
+        long scPtr = extractScPtr(sc);
+        if (scPtr != 0L && FoldMath.isLoaded()) {
+            FoldMath.nativeClearSurfaceSlot(scPtr);
         }
-        if (sLastIconWarped) {
-            if (sWarpSupported && tx != null && sc != null) {
+        if (st.isTilted) {
+            if (sMatrix4x4Supported) {
+                Object pObj = props;
+                if (pObj == null && tx != null && mForSurface != null) {
+                    try { pObj = mForSurface.invoke(tx, sc); } catch (Throwable ignored) {}
+                }
+                if (pObj != null) invokeSetMatrix4x4(pObj, IDENTITY_16);
+            }
+            st.isTilted = false;
+        }
+        if (st.isWarped) {
+            if (sWarpSupported && tx != null) {
                 invokeSetWarpEffectFromTx(tx, sc, false, IDENTITY_WARP_24);
             }
-            sLastIconWarped = false;
+            st.isWarped = false;
         }
     }
+
+    private static Object applyIconAlphaDirectOrProps(
+            long txPtr, long scPtr, Object tx, Object props, SurfaceControl sc, float alpha) {
+        float clamped = (alpha <= 0f) ? 0f : ((alpha >= 1f) ? 1f : alpha);
+        if (txPtr != 0L && scPtr != 0L && (FoldMath.getDirectGuiCaps() & FoldMath.CAP_ALPHA) != 0) {
+            if (FoldMath.nativeApplyDirectAlpha(txPtr, scPtr, clamped) > 0) {
+                return props;
+            }
+        }
+        if (props == null && tx != null && mForSurface != null) {
+            try { props = mForSurface.invoke(tx, sc); } catch (Throwable ignored) {}
+        }
+        if (props != null) {
+            invokePropsAlphaFast(props, clamped);
+        }
+        return props;
+    }
+
+    private static Object applyIconMatrixPosDirectOrProps(
+            long txPtr, long scPtr, Object tx, Object props, SurfaceControl sc,
+            float dsdx, float dtdx, float dtdy, float dsdy, float px, float py, float[] mv) {
+        int caps = FoldMath.getDirectGuiCaps();
+        if (txPtr != 0L && scPtr != 0L
+                && (caps & (FoldMath.CAP_MATRIX | FoldMath.CAP_POS)) == (FoldMath.CAP_MATRIX | FoldMath.CAP_POS)) {
+            if (FoldMath.nativeApplyDirectMatrixPos(txPtr, scPtr, dsdx, dtdx, dtdy, dsdy, px, py) > 0) {
+                return props;
+            }
+        }
+        if (mPropsSetMatrix != null) {
+            if (props == null && tx != null && mForSurface != null) {
+                try { props = mForSurface.invoke(tx, sc); } catch (Throwable ignored) {}
+            }
+            if (props != null) {
+                mv[0] = dsdx;
+                mv[1] = dtdx;
+                mv[2] = px;
+                mv[3] = dtdy;
+                mv[4] = dsdy;
+                mv[5] = py;
+                mv[6] = 0f;
+                mv[7] = 0f;
+                mv[8] = 1f;
+                Matrix adj = TL_ICON_POLY.get();
+                adj.setValues(mv);
+                try { mPropsSetMatrix.invoke(props, adj); } catch (Throwable ignored) {}
+            }
+        }
+        return props;
+    }
+
+    private static final ThreadLocal<long[]> TL_ICON_SYNC_LONGS = new ThreadLocal<long[]>() {
+        @Override protected long[] initialValue() { return new long[4]; }
+    };
+    private static final ThreadLocal<float[]> TL_ICON_SYNC_FLOATS = new ThreadLocal<float[]>() {
+        @Override protected float[] initialValue() { return new float[4]; }
+    };
 
     private static final ThreadLocal<float[]> TL_M9 = new ThreadLocal<float[]>() {
         @Override protected float[] initialValue() { return new float[9]; }
@@ -1308,7 +1414,7 @@ public class FoldHook implements IXposedHookLoadPackage {
 
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    TL_IN_ICON_UPDATER.set(BOOL_FALSE);
+                    TL_IN_ICON_UPDATER.set(BOOL_TRUE);
                     try {
                         checkMatrix4x4SupportOnce(cl);
                         checkWarpSupportOnce(cl);
@@ -1347,8 +1453,12 @@ public class FoldHook implements IXposedHookLoadPackage {
                         int ih = (fIconLayerH != null) ? fIconLayerH.getInt(param.thisObject) : 160;
                         if (iw <= 0 || ih <= 0) return;
 
-                        Object props = (mForSurface != null) ? mForSurface.invoke(tx, sc) : null;
                         initRuntimeOnce();
+                        long txPtr = extractTxPtr(tx);
+                        long scPtr = extractScPtr(sc);
+                        int caps = FoldMath.getDirectGuiCaps();
+                        Object props = null;
+
                         if (!FoldConfig.sEnabled || !FoldConfig.sIconSync) {
                             resetIconLayerEffectsIfNeeded(tx, props, sc);
                             return;
@@ -1362,6 +1472,46 @@ public class FoldHook implements IXposedHookLoadPackage {
                                 ? (curRect.height() / Math.max(1f, sh))
                                 : (curRect.width() / Math.max(1f, sw));
                         long nowNs = System.nanoTime();
+                        float queryIconCx = curRect.centerX() + wsScrollOffset;
+                        float queryIconCy = curRect.centerY() + drawerYOffset;
+
+                        long winFadeStart = sWinFadeStartNs;
+                        long winVisStart = sWinVisibleStartNs;
+                        long winOpaque = sWinOpaqueNs;
+                        long winLastCrop = sWinLastCropNs;
+                        float winCloseAlpha = sWinCloseAlpha;
+                        long winCloseAlphaNs = sWinCloseAlphaNs;
+                        boolean matchedWinSlab = false;
+                        if (FoldMath.isLoaded() && scPtr != 0L) {
+                            long[] sLongs = TL_ICON_SYNC_LONGS.get();
+                            float[] sFloats = TL_ICON_SYNC_FLOATS.get();
+                            int growBit = FoldMath.nativeQueryIconSync(
+                                    scPtr, queryIconCx, queryIconCy, normSpan, isOpen ? 1 : 0, nowNs, sLongs, sFloats);
+                            if (sLongs[0] > 0L || sLongs[1] > 0L || sLongs[2] > 0L) {
+                                winFadeStart = sLongs[0];
+                                winVisStart = sLongs[1];
+                                winOpaque = sLongs[2];
+                                winLastCrop = nowNs;
+                                matchedWinSlab = true;
+                            }
+                            if (sFloats[0] < 0.999f) {
+                                winCloseAlpha = sFloats[0];
+                                winCloseAlphaNs = nowNs;
+                            }
+                            if (!isOpen && growBit != 0) {
+                                isOpen = true;
+                                FoldMath.nativeQueryIconSync(
+                                        scPtr, queryIconCx, queryIconCy, normSpan, 1, nowNs, sLongs, sFloats);
+                                if (sLongs[0] > 0L || sLongs[1] > 0L || sLongs[2] > 0L) {
+                                    winFadeStart = sLongs[0];
+                                    winVisStart = sLongs[1];
+                                    winOpaque = sLongs[2];
+                                    winLastCrop = nowNs;
+                                    matchedWinSlab = true;
+                                }
+                            }
+                        }
+
                         boolean freshIconSession = (nowNs - sLastIconSpanNs) > 220_000_000L;
                         if (freshIconSession) {
                             sIconGrowingOpen = false;
@@ -1456,39 +1606,45 @@ public class FoldHook implements IXposedHookLoadPackage {
                             } catch (Throwable ignored) {}
                         }
 
+                        boolean directM16Ready = (txPtr != 0L && scPtr != 0L && (caps & FoldMath.CAP_MAT44) != 0);
+                        boolean directWarpReady = (txPtr != 0L && scPtr != 0L && (caps & FoldMath.CAP_WARP) != 0);
                         boolean wantTilt = FoldConfig.sTiltScale > 0.002f;
                         boolean wantWarp = FoldConfig.sWarpScale > 0.002f;
-                        boolean wantM16 = (sMatrix4x4Supported && props != null && wantTilt);
+                        boolean wantM16 = (sMatrix4x4Supported && wantTilt && (directM16Ready || mForSurface != null));
                         boolean wantWarpCall = (sWarpSupported && wantWarp);
                         if (!wantM16 && !wantWarpCall) {
-                            if (sMatrix4x4Supported && props != null) {
-                                invokeSetMatrix4x4(props, IDENTITY_16);
-                            }
-                            if (sWarpSupported) {
-                                invokeSetWarpEffectFromTx(tx, sc, false, IDENTITY_WARP_24);
-                            }
+                            resetIconLayerEffectsIfNeeded(tx, props, sc);
                             return;
                         }
 
-                        if (isOpen && (nowNs - sWinLastCropNs) > 180_000_000L) {
-                            sWinFadeStartNs = 0L;
-                            sWinVisibleStartNs = 0L;
-                            sWinFadeSc = null;
-                            sWinLastAlpha = 0f;
-                            sWinAlphaSetNs = 0L;
-                            sWinOpaqueNs = 0L;
+                        if (!matchedWinSlab) {
+                            if (isOpen && (nowNs - sWinLastCropNs) > 180_000_000L) {
+                                sWinFadeStartNs = 0L;
+                                sWinVisibleStartNs = 0L;
+                                sWinFadeSc = null;
+                                sWinLastAlpha = 0f;
+                                sWinAlphaSetNs = 0L;
+                                sWinOpaqueNs = 0L;
+                            }
+                            winFadeStart = sWinFadeStartNs;
+                            winVisStart = sWinVisibleStartNs;
+                            winOpaque = sWinOpaqueNs;
+                            winLastCrop = sWinLastCropNs;
+                            winCloseAlpha = sWinCloseAlpha;
+                            winCloseAlphaNs = sWinCloseAlphaNs;
                         }
-                        boolean winReady = isOpen && (sWinVisibleStartNs > 0L || sWinFadeStartNs > 0L)
-                                && (nowNs - sWinLastCropNs) < 180_000_000L;
-                        if (isOpen && winReady && sWinOpaqueNs == 0L
-                                && (nowNs - sWinFadeStartNs) > 220_000_000L
-                                && (sWinAlphaSetNs <= 0L || (nowNs - sWinAlphaSetNs) > 180_000_000L)) {
-                            sWinOpaqueNs = nowNs;
+                        boolean winReady = isOpen && (winVisStart > 0L || winFadeStart > 0L)
+                                && (nowNs - winLastCrop) < 180_000_000L;
+                        if (isOpen && winReady && winOpaque == 0L
+                                && (nowNs - winFadeStart) > 220_000_000L
+                                && (matchedWinSlab || sWinAlphaSetNs <= 0L || (nowNs - sWinAlphaSetNs) > 180_000_000L)) {
+                            winOpaque = nowNs;
+                            if (!matchedWinSlab) sWinOpaqueNs = nowNs;
                         }
-                        float opaqueMs = (isOpen && sWinOpaqueNs > 0L)
-                                ? ((nowNs - sWinOpaqueNs) / 1_000_000f) : 0f;
-                        boolean closeWinFading = !isOpen && sWinCloseAlpha < 0.97f
-                                && (nowNs - sWinCloseAlphaNs) < 180_000_000L;
+                        float opaqueMs = (isOpen && winOpaque > 0L)
+                                ? ((nowNs - winOpaque) / 1_000_000f) : 0f;
+                        boolean closeWinFading = !isOpen && winCloseAlpha < 0.97f
+                                && (nowNs - winCloseAlphaNs) < 180_000_000L;
 
                         boolean canSyncPortrait = isOpen && FoldConfig.sIconSync && !largeWidgetLayer
                                 && Math.abs(iw - ih) <= 8 && sh >= sw && curRect.width() > 1f;
@@ -1497,7 +1653,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                             int syncedWinH = computeIconSyncedCropH(p, Math.round(sw), Math.round(sh));
                             K = Math.max(1.0f, syncedWinH / Math.max(1f, sw));
                         }
-                        float effCx = curRect.centerX() + wsScrollOffset;
+                        float effCx = queryIconCx;
                         float effCy = (canSyncPortrait
                                 ? (curRect.top + (curRect.width() * K) * 0.5f)
                                 : curRect.centerY()) + drawerYOffset;
@@ -1516,7 +1672,23 @@ public class FoldHook implements IXposedHookLoadPackage {
                         int active;
                         boolean appliedInNative = false;
 
-                        if (FoldMath.areHooksRegistered()) {
+                        boolean canDirectAll = FoldMath.isLoaded() && txPtr != 0L && scPtr != 0L
+                                && (!wantM16 || directM16Ready) && (!wantWarpCall || directWarpReady);
+                        if (canDirectAll) {
+                            int res = FoldMath.nativeComputeAndApplyDirect(
+                                    txPtr, scPtr,
+                                    p, effCx, effCy, sw, sh,
+                                    isOpen ? 1 : 0, weight,
+                                    FoldConfig.sTiltScale, FoldConfig.sWarpScale, FoldConfig.sOpenEndP,
+                                    FoldConfig.sUncurlSpeed, FoldConfig.sCleanFunnel ? 1 : 0,
+                                    calcPivX, calcPivY, invD, calcExtW, calcExtH,
+                                    canSyncPortrait ? K : 1.0f, pivY,
+                                    wantM16 ? 1 : 0, wantWarpCall ? 1 : 0,
+                                    FoldMath.KIND_ICON, nowNs, -1f);
+                            active = (res != 0) ? 1 : 0;
+                            appliedInNative = ((res & FoldMath.RES_DIRECT_USED) != 0);
+                        } else if (FoldMath.areHooksRegistered()) {
+                            if (props == null && mForSurface != null) props = mForSurface.invoke(tx, sc);
                             int res = FoldMath.nativeComputeAndApplyFrame(
                                     p, effCx, effCy, sw, sh,
                                     isOpen ? 1 : 0, weight,
@@ -1564,7 +1736,6 @@ public class FoldHook implements IXposedHookLoadPackage {
                         }
 
                         if (!appliedInNative && active != 0 && wantM16 && canSyncPortrait && Math.abs(K - 1f) > 0.002f) {
-                            // Conjugate projective tilt matrix around (pivX, pivY) to match scaled Y axis K
                             float m0 = m16[0];
                             float m1 = m16[1] * K;
                             float m4 = m16[4] / K;
@@ -1588,51 +1759,47 @@ public class FoldHook implements IXposedHookLoadPackage {
                             m16[15] = 1f - pivX * m12 - pivY * m13;
                         }
 
-                        if (FoldConfig.sIconSync && props != null) {
-                            if (mPropsSetAlpha != null) {
-                                if (isOpen) {
-                                    if (p >= 0.85f) {
-                                        invokePropsAlphaFast(props, 0f);
-                                    } else if (!winReady || sWinOpaqueNs <= 0L) {
-                                        invokePropsAlphaFast(props, 1f);
-                                    } else if (opaqueMs < 30f) {
-                                        float t = Math.max(0f, Math.min(1f, opaqueMs / 30f));
-                                        float fade = 1f - t * t * (3f - 2f * t);
-                                        invokePropsAlphaFast(props, (fade <= 0f) ? 0f : fade);
-                                    } else {
-                                        invokePropsAlphaFast(props, 0f);
-                                    }
+                        if (FoldConfig.sIconSync) {
+                            if (isOpen) {
+                                if (p >= 0.85f) {
+                                    props = applyIconAlphaDirectOrProps(txPtr, scPtr, tx, props, sc, 0f);
+                                } else if (!winReady || winOpaque <= 0L) {
+                                    props = applyIconAlphaDirectOrProps(txPtr, scPtr, tx, props, sc, 1f);
+                                } else if (opaqueMs < 30f) {
+                                    float t = Math.max(0f, Math.min(1f, opaqueMs / 30f));
+                                    float fade = 1f - t * t * (3f - 2f * t);
+                                    props = applyIconAlphaDirectOrProps(txPtr, scPtr, tx, props, sc, fade);
                                 } else {
-                                    float obsFade = computeCloseObscuredFade(nowNs);
-                                    if (p > 0.085f || closeWinFading) {
-                                        if (!closeWinFading && p >= 0.44f) {
-                                            invokePropsAlphaFast(props, 0f);
-                                        } else if (p <= 0.24f) {
-                                            invokePropsAlphaFast(props, (obsFade >= 1f) ? 1f : obsFade);
-                                        } else {
-                                            float t = Math.max(0f, Math.min(1f, (0.44f - p) / 0.20f));
-                                            float fadeIn = t * t * (3f - 2f * t);
-                                            if (closeWinFading) {
-                                                float wBoost = Math.max(0f, Math.min(1f, (0.98f - sWinCloseAlpha) * 16f));
-                                                fadeIn = Math.max(fadeIn, wBoost);
-                                            }
-                                            float outA = fadeIn * obsFade;
-                                            invokePropsAlphaFast(props, (outA <= 0f) ? 0f : ((outA >= 1f) ? 1f : outA));
+                                    props = applyIconAlphaDirectOrProps(txPtr, scPtr, tx, props, sc, 0f);
+                                }
+                            } else {
+                                float obsFade = computeCloseObscuredFade(nowNs);
+                                if (p > 0.085f || closeWinFading) {
+                                    if (!closeWinFading && p >= 0.44f) {
+                                        props = applyIconAlphaDirectOrProps(txPtr, scPtr, tx, props, sc, 0f);
+                                    } else if (p <= 0.24f) {
+                                        props = applyIconAlphaDirectOrProps(txPtr, scPtr, tx, props, sc, obsFade);
+                                    } else {
+                                        float t = Math.max(0f, Math.min(1f, (0.44f - p) / 0.20f));
+                                        float fadeIn = t * t * (3f - 2f * t);
+                                        if (closeWinFading) {
+                                            float wBoost = Math.max(0f, Math.min(1f, (0.98f - winCloseAlpha) * 16f));
+                                            fadeIn = Math.max(fadeIn, wBoost);
                                         }
-                                    } else if (sCloseObscuredStartNs > 0L) {
-                                        invokePropsAlphaFast(props, (obsFade >= 1f) ? 1f : obsFade);
+                                        props = applyIconAlphaDirectOrProps(txPtr, scPtr, tx, props, sc, fadeIn * obsFade);
                                     }
+                                } else if (sCloseObscuredStartNs > 0L) {
+                                    props = applyIconAlphaDirectOrProps(txPtr, scPtr, tx, props, sc, obsFade);
                                 }
                             }
 
                             boolean iconVisible = isOpen
-                                    ? (p < 0.85f && (!winReady || sWinOpaqueNs <= 0L || opaqueMs < 35f))
+                                    ? (p < 0.85f && (!winReady || winOpaque <= 0L || opaqueMs < 35f))
                                     : (p < 0.44f || closeWinFading);
                             if (!isOpen) {
                                 noteCloseIluUpdate(param.thisObject, p, curRect);
                             }
-                            if (iconVisible && isOpen && canSyncPortrait
-                                    && fIconLayerMatrix != null && mPropsSetMatrix != null) {
+                            if (iconVisible && isOpen && canSyncPortrait && fIconLayerMatrix != null) {
                                 Object matObj = fIconLayerMatrix.get(param.thisObject);
                                 if (matObj instanceof Matrix) {
                                     float[] mv = TL_M9.get();
@@ -1654,27 +1821,15 @@ public class FoldHook implements IXposedHookLoadPackage {
                                                 + curRect.width() * 0.5f * (1f - margin);
                                         float targetTop = curRect.top + drawerYOffset
                                                 + (curRect.width() * K) * 0.5f * (1f - margin);
-                                        mv[0] = targetSx;
-                                        mv[1] = 0f;
-                                        mv[2] = targetLeft - targetSx * cropLeft;
-                                        mv[3] = 0f;
-                                        mv[4] = targetSy;
-                                        mv[5] = targetTop - targetSy * cropTop;
-                                        mv[6] = 0f;
-                                        mv[7] = 0f;
-                                        mv[8] = 1f;
-                                        Matrix adj = TL_ICON_POLY.get();
-                                        adj.setValues(mv);
-                                        TL_IN_ICON_UPDATER.set(BOOL_TRUE);
-                                        try {
-                                            mPropsSetMatrix.invoke(props, adj);
-                                        } finally {
-                                            TL_IN_ICON_UPDATER.set(BOOL_FALSE);
-                                        }
+                                        float px = targetLeft - targetSx * cropLeft;
+                                        float py = targetTop - targetSy * cropTop;
+                                        props = applyIconMatrixPosDirectOrProps(
+                                                txPtr, scPtr, tx, props, sc,
+                                                targetSx, 0f, 0f, targetSy, px, py, mv);
                                     }
                                 }
                             } else if (!isOpen && FoldConfig.sIconSync && !largeWidgetLayer
-                                    && curRect.width() > 1f && fIconLayerMatrix != null && mPropsSetMatrix != null) {
+                                    && curRect.width() > 1f && fIconLayerMatrix != null) {
                                 float mCloseT = Math.max(0f, Math.min(1f, (p - 0.18f) / 0.16f));
                                 float closeMargin = 1.0f - 0.045f * mCloseT * mCloseT * (3f - 2f * mCloseT);
                                 if (closeMargin < 0.9995f && (p < 0.44f || closeWinFading)) {
@@ -1683,20 +1838,13 @@ public class FoldHook implements IXposedHookLoadPackage {
                                         float[] mv = TL_M9.get();
                                         ((Matrix) matObj).getValues(mv);
                                         if (Math.abs(mv[1]) < 0.002f && Math.abs(mv[3]) < 0.002f && mv[0] > 0.01f) {
-                                            // Uniformly scale ColorOS's scrolled 1:1 IconSurface matrix around (effCx, effCy)
-                                            // so workspaceScrollOffset, drawerYOffset, and square icon proportions stay intact.
-                                            mv[0] *= closeMargin;
-                                            mv[4] *= closeMargin;
-                                            mv[2] = effCx + (mv[2] - effCx) * closeMargin;
-                                            mv[5] = effCy + (mv[5] - effCy) * closeMargin;
-                                            Matrix adj = TL_ICON_POLY.get();
-                                            adj.setValues(mv);
-                                            TL_IN_ICON_UPDATER.set(BOOL_TRUE);
-                                            try {
-                                                mPropsSetMatrix.invoke(props, adj);
-                                            } finally {
-                                                TL_IN_ICON_UPDATER.set(BOOL_FALSE);
-                                            }
+                                            float nSx = mv[0] * closeMargin;
+                                            float nSy = mv[4] * closeMargin;
+                                            float px = effCx + (mv[2] - effCx) * closeMargin;
+                                            float py = effCy + (mv[5] - effCy) * closeMargin;
+                                            props = applyIconMatrixPosDirectOrProps(
+                                                    txPtr, scPtr, tx, props, sc,
+                                                    nSx, 0f, 0f, nSy, px, py, mv);
                                         }
                                     }
                                 }
@@ -1708,27 +1856,29 @@ public class FoldHook implements IXposedHookLoadPackage {
                             return;
                         }
 
-                        SurfaceControl prevFxSc = (sLastIconFxScRef != null) ? sLastIconFxScRef.get() : null;
-                        if (prevFxSc != sc) {
-                            sLastIconFxScRef = new WeakReference<SurfaceControl>(sc);
-                            sLastIconTilted = false;
-                            sLastIconWarped = false;
-                        }
+                        SurfState stIcon = getOrCreateSurfState(sc, normSpan, isOpen ? 1f : -1f, false);
                         if (wantM16) {
-                            if (!appliedInNative) invokeSetMatrix4x4(props, m16);
-                            sLastIconTilted = true;
-                        } else if (sMatrix4x4Supported && props != null && sLastIconTilted) {
-                            invokeSetMatrix4x4(props, IDENTITY_16);
-                            sLastIconTilted = false;
+                            if (!appliedInNative) {
+                                if (props == null && mForSurface != null) props = mForSurface.invoke(tx, sc);
+                                if (props != null) invokeSetMatrix4x4(props, m16);
+                            }
+                            if (stIcon != null) stIcon.isTilted = true;
+                        } else if (sMatrix4x4Supported && stIcon != null && stIcon.isTilted) {
+                            if (props == null && mForSurface != null) props = mForSurface.invoke(tx, sc);
+                            if (props != null) invokeSetMatrix4x4(props, IDENTITY_16);
+                            stIcon.isTilted = false;
                         }
                         if (wantWarpCall) {
                             if (!appliedInNative) invokeSetWarpEffectFromTx(tx, sc, true, warp24);
-                            sLastIconWarped = true;
-                        } else if (sWarpSupported && sLastIconWarped) {
+                            if (stIcon != null) stIcon.isWarped = true;
+                        } else if (sWarpSupported && stIcon != null && stIcon.isWarped) {
                             invokeSetWarpEffectFromTx(tx, sc, false, IDENTITY_WARP_24);
-                            sLastIconWarped = false;
+                            stIcon.isWarped = false;
                         }
-                    } catch (Throwable ignored) {}
+                    } catch (Throwable ignored) {
+                    } finally {
+                        TL_IN_ICON_UPDATER.set(BOOL_FALSE);
+                    }
                 }
             });
         } catch (Throwable t) {
@@ -1919,6 +2069,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                     if (isActiveWidgetSession(!isCloseDir, nowNs)) {
                         return;
                     }
+                    long scPtr = extractScPtr(sc);
                     if (isCloseDir) {
                         float origCloseA = ((Float) param.args[0]).floatValue();
                         float obsFade = computeCloseObscuredFade(nowNs);
@@ -1930,6 +2081,13 @@ public class FoldHook implements IXposedHookLoadPackage {
                         if (sx > 0.08f && sx < 0.96f) {
                             sWinCloseAlpha = origCloseA;
                             sWinCloseAlphaNs = nowNs;
+                            st.winCloseAlpha = origCloseA;
+                            st.winCloseAlphaNs = nowNs;
+                            if (scPtr != 0L && FoldMath.isLoaded()) {
+                                FoldMath.nativeRecordWinFade(scPtr, st.lastCx, st.lastCy, 0,
+                                        st.winFadeStartNs, st.winVisibleStartNs, st.winOpaqueNs,
+                                        st.winCloseAlpha, st.lastOpenSx, nowNs);
+                            }
                         }
                         return;
                     }
@@ -1939,6 +2097,14 @@ public class FoldHook implements IXposedHookLoadPackage {
                         if (sWinFadeSc == sc) {
                             noteOpenWinAlpha(origA, nowNs);
                         }
+                        st.winLastAlpha = origA;
+                        st.winAlphaSetNs = nowNs;
+                        if (origA >= 0.90f && st.winOpaqueNs == 0L) st.winOpaqueNs = nowNs;
+                        if (scPtr != 0L && FoldMath.isLoaded()) {
+                            FoldMath.nativeRecordWinFade(scPtr, st.lastCx, st.lastCy, 1,
+                                    st.winFadeStartNs, st.winVisibleStartNs, st.winOpaqueNs,
+                                    st.winCloseAlpha, sx, nowNs);
+                        }
                         return;
                     }
                     boolean holdZeroAlpha = (cw <= 4 && ch <= 4 && sx < 0.58f)
@@ -1947,13 +2113,31 @@ public class FoldHook implements IXposedHookLoadPackage {
                         param.args[0] = FLOAT_ZERO;
                         sWinLastAlpha = 0f;
                         sWinAlphaSetNs = nowNs;
+                        st.winLastAlpha = 0f;
+                        st.winAlphaSetNs = nowNs;
+                        if (scPtr != 0L && FoldMath.isLoaded()) {
+                            FoldMath.nativeRecordWinFade(scPtr, st.lastCx, st.lastCy, 1,
+                                    st.winFadeStartNs, st.winVisibleStartNs, st.winOpaqueNs,
+                                    st.winCloseAlpha, sx, nowNs);
+                        }
                         return;
                     }
                     noteOpenWinFrame(sc, cw, ch, sx, nowNs);
                     if (sWinVisibleStartNs <= 0L) {
                         sWinVisibleStartNs = nowNs;
                     }
-                    float visMs = (nowNs - sWinVisibleStartNs) / 1_000_000f;
+                    if (st.winFadeStartNs <= 0L || (nowNs - st.winLastCropNs) > 180_000_000L
+                            || (nowNs - st.winFadeStartNs) > 1_200_000_000L) {
+                        st.winFadeStartNs = nowNs;
+                        st.winVisibleStartNs = 0L;
+                        st.winOpaqueNs = 0L;
+                        st.winCloseAlpha = 1f;
+                    }
+                    st.winLastCropNs = nowNs;
+                    if (st.winVisibleStartNs <= 0L) {
+                        st.winVisibleStartNs = nowNs;
+                    }
+                    float visMs = (nowNs - st.winVisibleStartNs) / 1_000_000f;
                     float targetA = 1f;
                     if (visMs < 35f) {
                         float t = Math.max(0f, Math.min(1f, visMs / 35f));
@@ -1964,6 +2148,14 @@ public class FoldHook implements IXposedHookLoadPackage {
                         param.args[0] = (outA >= 1f) ? FLOAT_ONE : Float.valueOf(outA);
                     }
                     noteOpenWinAlpha(outA, nowNs);
+                    st.winLastAlpha = outA;
+                    st.winAlphaSetNs = nowNs;
+                    if (outA >= 0.90f && st.winOpaqueNs == 0L) st.winOpaqueNs = nowNs;
+                    if (scPtr != 0L && FoldMath.isLoaded()) {
+                        FoldMath.nativeRecordWinFade(scPtr, st.lastCx, st.lastCy, 1,
+                                st.winFadeStartNs, st.winVisibleStartNs, st.winOpaqueNs,
+                                st.winCloseAlpha, sx, nowNs);
+                    }
                 }
             });
 
@@ -2120,8 +2312,25 @@ public class FoldHook implements IXposedHookLoadPackage {
                 protected void afterHookedMethod(MethodHookParam param) {
                     if (!FoldConfig.sEnabled || TL_IN_CORNER_HOOK.get()) return;
                     float[] c3 = TL_CORNER_3ARG.get();
-                    if (c3[3] < 0.5f || mPropsSetCorner3 == null) return;
+                    if (c3[3] < 0.5f) return;
                     c3[3] = 0f;
+                    int caps = FoldMath.getDirectGuiCaps();
+                    if (FoldMath.isLoaded() && (caps & (FoldMath.CAP_CORNER_EXT | FoldMath.CAP_CORNER)) != 0
+                            && fMSurface != null) {
+                        try {
+                            Object obj = fMSurface.get(param.thisObject);
+                            long txPtr = extractTxPtrFromProps(param.thisObject);
+                            long scPtr = (obj instanceof SurfaceControl) ? extractScPtr((SurfaceControl) obj) : 0L;
+                            if (txPtr != 0L && scPtr != 0L) {
+                                int ver = Math.round(c3[2]);
+                                int useExt = (caps & FoldMath.CAP_CORNER_EXT) != 0 ? 1 : 0;
+                                if (FoldMath.nativeApplyDirectCorner(txPtr, scPtr, c3[0], c3[1], ver, useExt) > 0) {
+                                    return;
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                    if (mPropsSetCorner3 == null) return;
                     TL_IN_CORNER_HOOK.set(BOOL_TRUE);
                     try {
                         invokePropsCorner3Fast(param.thisObject, c3[0], c3[1], Math.round(c3[2]));
@@ -2189,6 +2398,27 @@ public class FoldHook implements IXposedHookLoadPackage {
                     }
                     if (notifyReady && origW > 4 && origH > 4) {
                         noteOpenWinFrame(sc, origW, origH, sx, nowNs);
+                        if ((origW > 4 && origH > 4) || sx > 0.58f) {
+                            boolean freshWin = (st.winFadeStartNs <= 0L)
+                                    || (nowNs - st.winLastCropNs) > 180_000_000L
+                                    || (nowNs - st.winFadeStartNs) > 1_200_000_000L;
+                            st.winLastCropNs = nowNs;
+                            if (freshWin) {
+                                st.winFadeStartNs = nowNs;
+                                st.winVisibleStartNs = 0L;
+                                st.winOpaqueNs = 0L;
+                                st.winLastAlpha = 0f;
+                                st.winAlphaSetNs = 0L;
+                                st.winCloseAlpha = 1f;
+                                st.winCloseAlphaNs = 0L;
+                            }
+                            long scPtr = extractScPtr(sc);
+                            if (scPtr != 0L && FoldMath.isLoaded()) {
+                                FoldMath.nativeRecordWinFade(scPtr, st.lastCx, st.lastCy, 1,
+                                        st.winFadeStartNs, st.winVisibleStartNs, st.winOpaqueNs,
+                                        st.winCloseAlpha, sx, nowNs);
+                            }
+                        }
                     }
                     float fallbackSx = ((nowNs - sLastOpenSxNs) < 120_000_000L && sLastOpenSx > 0.14f)
                             ? sLastOpenSx : 0.14f;
@@ -2762,9 +2992,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                 protected void beforeHookedMethod(MethodHookParam param) {
                     Object self = param.thisObject;
                     if (self == null) return;
-                    WeakReference<Object> ref = sLastSeededQtm9Ref;
-                    if (ref != null && ref.get() == self) return;
-                    sLastSeededQtm9Ref = new WeakReference<Object>(self);
+                    if (sQtm9Ring.containsOrAdd(self)) return;
                     try {
                         Object targets = (fQtm9Targets != null) ? fQtm9Targets.get(self) : null;
                         Rect crop = (fQtm9Crop != null && fQtm9Crop.get(self) instanceof Rect)
@@ -3221,29 +3449,10 @@ public class FoldHook implements IXposedHookLoadPackage {
                 if (param.args == null || param.args.length < 1 || !(param.args[0] instanceof Long)) return;
 
                 long realMs = ((Long) param.args[0]).longValue();
-                if (realMs == 0L) return;
-                SpringClock clk;
-                synchronized (sSpringClocks) {
-                    clk = sSpringClocks.get(param.thisObject);
-                    if (clk == null) {
-                        clk = new SpringClock();
-                        sSpringClocks.put(param.thisObject, clk);
-                    }
-                }
-                synchronized (clk) {
-                    if (clk.lastRealMs == 0L || realMs <= clk.lastRealMs || (realMs - clk.lastRealMs) >= 2500L) {
-                        clk.lastRealMs = realMs;
-                        clk.virtualMs = realMs;
-                        clk.fracRem = 0.0;
-                    } else {
-                        long dt = Math.min(48L, realMs - clk.lastRealMs);
-                        double scaled = dt * (double) rate + clk.fracRem;
-                        long step = Math.max(1L, (long) Math.floor(scaled));
-                        clk.fracRem = Math.max(0.0, scaled - step);
-                        clk.lastRealMs = realMs;
-                        clk.virtualMs += step;
-                        param.args[0] = Long.valueOf(clk.virtualMs);
-                    }
+                if (realMs == 0L || !FoldMath.isLoaded()) return;
+                long vMs = FoldMath.nativeStepSpringClock(System.identityHashCode(param.thisObject), realMs, rate);
+                if (vMs != realMs) {
+                    param.args[0] = Long.valueOf(vMs);
                 }
             }
         };
@@ -3611,6 +3820,10 @@ public class FoldHook implements IXposedHookLoadPackage {
             }
         }
         if (wasActive) {
+            long scPtr = extractScPtr(sc);
+            if (scPtr != 0L && FoldMath.isLoaded()) {
+                FoldMath.nativeClearSurfaceSlot(scPtr);
+            }
             if (FoldConfig.sHotParallelFix && wasOpen && lastSx >= 0.86f) {
                 invokeSetCornerRadiusFromProps(props, sc, 0f);
             }
@@ -3677,6 +3890,16 @@ public class FoldHook implements IXposedHookLoadPackage {
     }
 
     private static void forceResetSurfaceDirect(SurfaceControl sc, boolean clearCorner) {
+        if (sc == null || !sc.isValid()) return;
+        long scPtr = extractScPtr(sc);
+        if (scPtr != 0L && FoldMath.isLoaded()) {
+            FoldMath.nativeClearSurfaceSlot(scPtr);
+            if (!clearCorner && (FoldMath.getDirectGuiCaps() & FoldMath.CAP_TX_POOL) != 0) {
+                if (FoldMath.nativeCommitResetSurface(scPtr, 1, 1) > 0) {
+                    return;
+                }
+            }
+        }
         SurfaceControl.Transaction tx = null;
         try {
             tx = new SurfaceControl.Transaction();
@@ -3748,6 +3971,18 @@ public class FoldHook implements IXposedHookLoadPackage {
             st.prevSx = sx;
             resetSurfaceProps(st, props, sc);
             clearOpenWinFadeIfMatch(sc);
+            long scPtr = extractScPtr(sc);
+            if (scPtr != 0L && FoldMath.isLoaded()) {
+                FoldMath.nativeClearSurfaceSlot(scPtr);
+            }
+            st.winLastCropNs = 0L;
+            st.winFadeStartNs = 0L;
+            st.winVisibleStartNs = 0L;
+            st.winOpaqueNs = 0L;
+            st.winLastAlpha = 0f;
+            st.winAlphaSetNs = 0L;
+            st.winCloseAlpha = 1f;
+            st.winCloseAlphaNs = 0L;
             st.curWeight = 0f;
             st.openRampInit = false;
             st.openStartNs = 0L;
@@ -4061,6 +4296,9 @@ public class FoldHook implements IXposedHookLoadPackage {
             cy = ty + sy * pivY;
         }
 
+        long scPtr = extractScPtr(sc);
+        st.lastCx = cx;
+        st.lastCy = cy;
         if (!st.isIconSurface && FoldConfig.sIconSync && !inTaskSim && !inFloat
                 && !st.inNavpillSession && !st.suppressThisTransition && !fixedRotTiltOnly) {
             sLastWinIsOpen = isOpen;
@@ -4068,15 +4306,40 @@ public class FoldHook implements IXposedHookLoadPackage {
             if (isOpen && p < 0.85f) {
                 sLastOpenSx = sx;
                 sLastOpenSxNs = nowNs;
+                st.lastOpenSx = sx;
                 noteOpenWinFrame(sc, cropW, cropH, sx, nowNs);
+                if ((cropW > 4 && cropH > 4) || sx > 0.58f) {
+                    boolean freshWin = (st.winFadeStartNs <= 0L)
+                            || (nowNs - st.winLastCropNs) > 180_000_000L
+                            || (nowNs - st.winFadeStartNs) > 1_200_000_000L;
+                    st.winLastCropNs = nowNs;
+                    if (freshWin) {
+                        st.winFadeStartNs = nowNs;
+                        st.winVisibleStartNs = 0L;
+                        st.winOpaqueNs = 0L;
+                        st.winLastAlpha = 0f;
+                        st.winAlphaSetNs = 0L;
+                        st.winCloseAlpha = 1f;
+                        st.winCloseAlphaNs = 0L;
+                    }
+                    if (scPtr != 0L && FoldMath.isLoaded()) {
+                        FoldMath.nativeRecordWinFade(scPtr, cx, cy, 1,
+                                st.winFadeStartNs, st.winVisibleStartNs, st.winOpaqueNs,
+                                st.winCloseAlpha, sx, nowNs);
+                    }
+                }
             } else if (!isOpen) {
                 clearOpenWinFadeIfMatch(sc);
             }
         }
 
+        long txPtr = (props != null) ? extractTxPtrFromProps(props) : 0L;
+        int caps = FoldMath.getDirectGuiCaps();
+        boolean directM16Ready = (txPtr != 0L && scPtr != 0L && (caps & FoldMath.CAP_MAT44) != 0);
+        boolean directWarpReady = (txPtr != 0L && scPtr != 0L && (caps & FoldMath.CAP_WARP) != 0);
         boolean wantTilt = FoldConfig.sTiltScale > 0.002f;
         boolean wantWarp = !fixedRotTiltOnly && FoldConfig.sWarpScale > 0.002f;
-        boolean wantM16 = (sMatrix4x4Supported && mSetMatrix4x4 != null && wantTilt);
+        boolean wantM16 = (sMatrix4x4Supported && (directM16Ready || mSetMatrix4x4 != null) && wantTilt);
         boolean wantWarpCall = (sWarpSupported && wantWarp);
         if (!wantM16 && !wantWarpCall) {
             resetSurfaceProps(st, props, sc);
@@ -4096,7 +4359,24 @@ public class FoldHook implements IXposedHookLoadPackage {
         int active;
         boolean appliedInNative = false;
 
-        if (FoldMath.areHooksRegistered()) {
+        boolean canDirectAll = FoldMath.isLoaded() && txPtr != 0L && scPtr != 0L
+                && (!wantM16 || directM16Ready) && (!wantWarpCall || directWarpReady);
+        if (canDirectAll) {
+            int res = FoldMath.nativeComputeAndApplyDirect(
+                    txPtr, scPtr,
+                    p, cx, cy, sw, sh, isOpen ? 1 : 0, st.curWeight,
+                    FoldConfig.sTiltScale, FoldConfig.sWarpScale, FoldConfig.sOpenEndP,
+                    FoldConfig.sUncurlSpeed, FoldConfig.sCleanFunnel ? 1 : 0,
+                    pivX, pivY, invD, calcExtW, calcExtH,
+                    1.0f, pivY, wantM16 ? 1 : 0, wantWarpCall ? 1 : 0,
+                    FoldMath.KIND_WIN, nowNs, -1f);
+            active = (res != 0) ? 1 : 0;
+            if (active == 0) {
+                resetSurfaceProps(st, props, sc);
+                return;
+            }
+            appliedInNative = ((res & FoldMath.RES_DIRECT_USED) != 0);
+        } else if (FoldMath.areHooksRegistered()) {
             int res = FoldMath.nativeComputeAndApplyFrame(
                     p, cx, cy, sw, sh, isOpen ? 1 : 0, st.curWeight,
                     FoldConfig.sTiltScale, FoldConfig.sWarpScale, FoldConfig.sOpenEndP,
@@ -4427,6 +4707,18 @@ public class FoldHook implements IXposedHookLoadPackage {
 
     private static void invokeSetCornerRadiusFromProps(
             Object props, SurfaceControl sc, float radius) {
+        int caps = FoldMath.getDirectGuiCaps();
+        if (FoldMath.isLoaded() && (caps & (FoldMath.CAP_CORNER_EXT | FoldMath.CAP_CORNER)) != 0
+                && props != null && sc != null && sc.isValid()) {
+            long txPtr = extractTxPtrFromProps(props);
+            long scPtr = extractScPtr(sc);
+            if (txPtr != 0L && scPtr != 0L) {
+                int useExt = (caps & FoldMath.CAP_CORNER_EXT) != 0 ? 1 : 0;
+                if (FoldMath.nativeApplyDirectCorner(txPtr, scPtr, radius, 0f, 0, useExt) > 0) {
+                    return;
+                }
+            }
+        }
         if (props != null && radius <= 0.01f && mPropsSetCorner3 != null && !TL_IN_CORNER_HOOK.get()) {
             TL_IN_CORNER_HOOK.set(BOOL_TRUE);
             try {
@@ -4700,11 +4992,23 @@ public class FoldHook implements IXposedHookLoadPackage {
                 }
             }
 
-            if (FoldMath.isLoaded() && !FoldMath.areHooksRegistered()) {
-                FoldMath.registerNativeHooks(
-                        mSetMatrix4x4, mSetWarpEffect,
-                        fPropsOuter, fTxMTransaction,
-                        mPropsSetCorner3, mPropsSetAlpha);
+            if (FoldMath.isLoaded()) {
+                if (!FoldMath.areHooksRegistered()) {
+                    FoldMath.registerNativeHooks(
+                            mSetMatrix4x4, mSetWarpEffect,
+                            fPropsOuter, fTxMTransaction,
+                            mPropsSetCorner3, mPropsSetAlpha);
+                }
+                FoldMath.initDirectGui();
+                if (System.getProperties().get("oplus.surface_fx.reader") == null) {
+                    System.getProperties().put("oplus.surface_fx.reader",
+                            SurfStateRing.createSurfaceFxReader(new SurfStateRing.FxReaderDelegate() {
+                                @Override
+                                public int readFx(long scPtr, float[] out42) {
+                                    return FoldMath.nativeReadSurfaceFx(scPtr, out42);
+                                }
+                            }));
+                }
             }
 
             if (!sConfigInitDone) {
@@ -4721,7 +5025,8 @@ public class FoldHook implements IXposedHookLoadPackage {
                 } else {
                     XposedBridge.log(TAG + ": Runtime ready screen="
                             + Math.round(sScreenW) + "x" + Math.round(sScreenH)
-                            + "@" + sDensity + " rust=true jni=" + FoldMath.areHooksRegistered());
+                            + "@" + sDensity + " rust=true jni=" + FoldMath.areHooksRegistered()
+                            + " directGui=0x" + Integer.toHexString(FoldMath.getDirectGuiCaps()));
                 }
             }
         } catch (Throwable t) {
@@ -4765,55 +5070,7 @@ public class FoldHook implements IXposedHookLoadPackage {
 
     private static boolean isAppWarmForPreStart(Context ctx, String pkg) {
         if (ctx == null || pkg == null || pkg.isEmpty()) return false;
-        long nowMs = SystemClock.uptimeMillis();
-        if (pkg.equals(sWarmCheckPkg) && (nowMs - sWarmCheckUptimeMs) < 400L) {
-            return sWarmCheckResult;
-        }
-        boolean warm = false;
-        try {
-            Object am = sCachedActivityManager;
-            if (am == null) {
-                if (mCtxGetSystemService == null) {
-                    mCtxGetSystemService = ctx.getClass().getMethod("getSystemService", String.class);
-                }
-                am = mCtxGetSystemService.invoke(ctx, "activity");
-                if (am != null) sCachedActivityManager = am;
-            }
-            if (am == null) return false;
-            if (mAmGetRunningTasks == null) {
-                mAmGetRunningTasks = am.getClass().getMethod("getRunningTasks", int.class);
-            }
-            Object listObj = mAmGetRunningTasks.invoke(am, Integer.valueOf(12));
-            if (!(listObj instanceof java.util.List)) return false;
-            java.util.List<?> list = (java.util.List<?>) listObj;
-            for (int i = 0; i < list.size(); i++) {
-                Object rti = list.get(i);
-                if (rti == null) continue;
-                try {
-                    if (fRtiTopActivity == null) {
-                        Class<?> rc = rti.getClass();
-                        fRtiTopActivity = findFieldInHierarchy(rc, "topActivity");
-                        fRtiBaseActivity = findFieldInHierarchy(rc, "baseActivity");
-                        fRtiNumRunning = findFieldInHierarchy(rc, "numRunning");
-                    }
-                    if (fRtiNumRunning != null && fRtiNumRunning.getInt(rti) <= 0) {
-                        continue;
-                    }
-                    Object topObj = (fRtiTopActivity != null) ? fRtiTopActivity.get(rti) : null;
-                    Object baseObj = (fRtiBaseActivity != null) ? fRtiBaseActivity.get(rti) : null;
-                    String topPkg = (topObj instanceof ComponentName) ? ((ComponentName) topObj).getPackageName() : null;
-                    String basePkg = (baseObj instanceof ComponentName) ? ((ComponentName) baseObj).getPackageName() : null;
-                    if (pkg.equals(topPkg) || pkg.equals(basePkg)) {
-                        warm = true;
-                        break;
-                    }
-                } catch (Throwable ignored) {}
-            }
-        } catch (Throwable ignored) {}
-        sWarmCheckPkg = pkg;
-        sWarmCheckResult = warm;
-        sWarmCheckUptimeMs = nowMs;
-        return warm;
+        return LaunchLatencyBooster.lookupWarmTask(ctx, pkg).isWarm;
     }
 
     private static long computeColdPreStartHoldMs() {
@@ -5538,18 +5795,27 @@ public class FoldHook implements IXposedHookLoadPackage {
                 va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
                     @Override
                     public void onAnimationUpdate(ValueAnimator anim) {
-                        if (!sColdPreStartActive || sColdFadeAnim != va || !thumbSc.isValid()) {
-                            anim.cancel();
-                            return;
-                        }
-                        float a = ((Float) anim.getAnimatedValue()).floatValue();
-                        SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
-                        try {
-                            tx.setAlpha(thumbSc, a);
-                            tx.apply();
-                        } catch (Throwable ignored) {
-                        } finally {
-                            tx.close();
+                        synchronized (sPaintLock) {
+                            if (!sColdPreStartActive || sColdFadeAnim != va || !thumbSc.isValid()) {
+                                anim.cancel();
+                                return;
+                            }
+                            float a = ((Float) anim.getAnimatedValue()).floatValue();
+                            long thumbPtr = extractScPtr(thumbSc);
+                            if (thumbPtr != 0L && FoldMath.isLoaded()
+                                    && (FoldMath.getDirectGuiCaps() & FoldMath.CAP_TX_POOL) != 0) {
+                                if (FoldMath.nativeCommitThumbAlpha(thumbPtr, a, 0) > 0) {
+                                    return;
+                                }
+                            }
+                            SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
+                            try {
+                                tx.setAlpha(thumbSc, a);
+                                tx.apply();
+                            } catch (Throwable ignored) {
+                            } finally {
+                                tx.close();
+                            }
                         }
                     }
                 });
@@ -5572,47 +5838,70 @@ public class FoldHook implements IXposedHookLoadPackage {
 
     private static void handoffColdThumbToTaskLeashNow() {
         if (mGetThumbSc == null) return;
+        SurfaceControl thumbSc = null;
         try {
-            Object scObj = mGetThumbSc.invoke(null);
-            if (!(scObj instanceof SurfaceControl)) return;
-            SurfaceControl thumbSc = (SurfaceControl) scObj;
-            if (!thumbSc.isValid()) {
-                releaseColdThumbSurfaceNow();
-                return;
+            synchronized (sPaintLock) {
+                Object scObj = mGetThumbSc.invoke(null);
+                if (!(scObj instanceof SurfaceControl)) return;
+                thumbSc = (SurfaceControl) scObj;
+                if (!thumbSc.isValid()) {
+                    releaseColdThumbSurfaceNow();
+                    return;
+                }
+                trackColdThumbSc(thumbSc);
+                SurfaceControl taskLeash = sColdShowDirectParent;
+                long thumbPtr = extractScPtr(thumbSc);
+                long parentPtr = (taskLeash != null && taskLeash.isValid()) ? extractScPtr(taskLeash) : 0L;
+                int caps = FoldMath.getDirectGuiCaps();
+                if (thumbPtr != 0L && FoldMath.isLoaded() && (caps & FoldMath.CAP_TX_POOL) != 0) {
+                    if (FoldMath.nativeCommitThumbHandoff(
+                            thumbPtr, parentPtr,
+                            Math.max(1, Math.round(sScreenW)), Math.max(1, Math.round(sScreenH))) > 0) {
+                        clearColdThumbSurfState(thumbSc);
+                    } else {
+                        thumbSc = fallbackJavaHandoff(thumbSc, taskLeash);
+                    }
+                } else {
+                    thumbSc = fallbackJavaHandoff(thumbSc, taskLeash);
+                }
             }
-            trackColdThumbSc(thumbSc);
-            SurfaceControl taskLeash = sColdShowDirectParent;
-            SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
-            try {
-                if (taskLeash != null && taskLeash.isValid()) {
-                    tx.reparent(thumbSc, taskLeash);
-                    try {
-                        if (mTxSetLayer == null) {
-                            mTxSetLayer = SurfaceControl.Transaction.class
-                                    .getMethod("setLayer", SurfaceControl.class, int.class);
-                        }
-                        mTxSetLayer.invoke(tx, thumbSc, Integer.valueOf(Integer.MAX_VALUE));
-                    } catch (Throwable ignored) {}
-                }
-                tx.setMatrix(thumbSc, 1f, 0f, 0f, 1f);
-                if (sMatrix4x4Supported && mTxSetMatrix4x4 != null) {
-                    try { mTxSetMatrix4x4.invoke(tx, thumbSc, IDENTITY_16); } catch (Throwable ignored) {}
-                }
-                if (sWarpSupported && mSetWarpEffect != null) {
-                    try { mSetWarpEffect.invoke(tx, thumbSc, false, IDENTITY_WARP_24); } catch (Throwable ignored) {}
-                }
-                clearColdThumbSurfState(thumbSc);
-                tx.setPosition(thumbSc, 0f, 0f);
-                tx.setWindowCrop(thumbSc, Math.max(1, Math.round(sScreenW)), Math.max(1, Math.round(sScreenH)));
-                tx.setCornerRadius(thumbSc, 0f);
-                tx.setAlpha(thumbSc, 1f);
-                tx.show(thumbSc);
-                tx.apply();
-            } finally {
-                tx.close();
+            if (thumbSc != null) {
+                startColdThumbFadeOut(thumbSc);
             }
-            startColdThumbFadeOut(thumbSc);
         } catch (Throwable ignored) {}
+    }
+
+    private static SurfaceControl fallbackJavaHandoff(SurfaceControl thumbSc, SurfaceControl taskLeash) {
+        SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
+        try {
+            if (taskLeash != null && taskLeash.isValid()) {
+                tx.reparent(thumbSc, taskLeash);
+                try {
+                    if (mTxSetLayer == null) {
+                        mTxSetLayer = SurfaceControl.Transaction.class
+                                .getMethod("setLayer", SurfaceControl.class, int.class);
+                    }
+                    mTxSetLayer.invoke(tx, thumbSc, Integer.valueOf(Integer.MAX_VALUE));
+                } catch (Throwable ignored) {}
+            }
+            tx.setMatrix(thumbSc, 1f, 0f, 0f, 1f);
+            if (sMatrix4x4Supported && mTxSetMatrix4x4 != null) {
+                try { mTxSetMatrix4x4.invoke(tx, thumbSc, IDENTITY_16); } catch (Throwable ignored) {}
+            }
+            if (sWarpSupported && mSetWarpEffect != null) {
+                try { mSetWarpEffect.invoke(tx, thumbSc, false, IDENTITY_WARP_24); } catch (Throwable ignored) {}
+            }
+            clearColdThumbSurfState(thumbSc);
+            tx.setPosition(thumbSc, 0f, 0f);
+            tx.setWindowCrop(thumbSc, Math.max(1, Math.round(sScreenW)), Math.max(1, Math.round(sScreenH)));
+            tx.setCornerRadius(thumbSc, 0f);
+            tx.setAlpha(thumbSc, 1f);
+            tx.show(thumbSc);
+            tx.apply();
+            return thumbSc;
+        } finally {
+            tx.close();
+        }
     }
 
     private static SurfaceControl findOpeningAppParentSc(Object[] targets, boolean preferTaskLeash) {
@@ -5649,10 +5938,11 @@ public class FoldHook implements IXposedHookLoadPackage {
 
     private static void clearColdThumbSurfState(SurfaceControl thumbSc) {
         if (thumbSc == null) return;
-        SurfState st;
-        synchronized (sSurfaceState) {
-            st = sSurfaceState.get(thumbSc);
+        long scPtr = extractScPtr(thumbSc);
+        if (scPtr != 0L && FoldMath.isLoaded()) {
+            FoldMath.nativeClearSurfaceSlot(scPtr);
         }
+        SurfState st = getSurfState(thumbSc);
         if (st != null) {
             synchronized (st) {
                 st.isTilted = false;
