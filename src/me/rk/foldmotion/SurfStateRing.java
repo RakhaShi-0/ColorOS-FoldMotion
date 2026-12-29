@@ -1,6 +1,8 @@
 package me.rk.foldmotion;
 
 import java.lang.ref.WeakReference;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.ObjLongConsumer;
 
 /**
@@ -16,42 +18,44 @@ final class SurfStateRing<T> {
         int readFx(long scPtr, float[] out42);
     }
 
-    private final int mCap;
-    private final long[] mPtrs;
-    @SuppressWarnings("unchecked")
-    private final WeakReference<Object>[] mRefs;
-    private final Object[] mVals;
-    private final long[] mTouchSeq;
-    private final Object mWriteLock = new Object();
-    private long mSeq = 0L;
+    private static final class Entry<T> {
+        final long scPtr;
+        final WeakReference<Object> ref;
+        final T val;
+        volatile long touchSeq;
 
-    @SuppressWarnings("unchecked")
-    SurfStateRing(int capacity) {
-        mCap = Math.max(4, capacity);
-        mPtrs = new long[mCap];
-        mRefs = (WeakReference<Object>[]) new WeakReference[mCap];
-        mVals = new Object[mCap];
-        mTouchSeq = new long[mCap];
+        Entry(long scPtr, Object keyObj, T val, long seq) {
+            this.scPtr = scPtr;
+            this.ref = new WeakReference<Object>(keyObj);
+            this.val = val;
+            this.touchSeq = seq;
+        }
     }
 
-    @SuppressWarnings("unchecked")
+    private final int mCap;
+    private final AtomicReferenceArray<Entry<T>> mSlots;
+    private final AtomicLong mSeq = new AtomicLong(0L);
+    private final Object mWriteLock = new Object();
+
+    SurfStateRing(int capacity) {
+        mCap = Math.max(4, capacity);
+        mSlots = new AtomicReferenceArray<Entry<T>>(mCap);
+    }
+
     T getFast(long scPtr, Object keyObj) {
         if (scPtr == 0L || keyObj == null) {
             return null;
         }
         for (int i = 0; i < mCap; i++) {
-            if (mPtrs[i] == scPtr) {
-                WeakReference<Object> ref = mRefs[i];
-                if (ref != null && ref.get() == keyObj) {
-                    mTouchSeq[i] = ++mSeq;
-                    return (T) mVals[i];
-                }
+            Entry<T> e = mSlots.get(i);
+            if (e != null && e.scPtr == scPtr && e.ref.get() == keyObj) {
+                e.touchSeq = mSeq.incrementAndGet();
+                return e.val;
             }
         }
         return null;
     }
 
-    @SuppressWarnings("unchecked")
     T putOrGet(long scPtr, Object keyObj, Factory<T> factory) {
         if (scPtr == 0L || keyObj == null || factory == null) {
             return null;
@@ -65,30 +69,31 @@ final class SurfStateRing<T> {
             int oldestIdx = 0;
             long oldestSeq = Long.MAX_VALUE;
             for (int i = 0; i < mCap; i++) {
-                WeakReference<Object> ref = mRefs[i];
-                Object curObj = (ref != null) ? ref.get() : null;
-                if (mPtrs[i] == scPtr && curObj == keyObj && mVals[i] != null) {
-                    mTouchSeq[i] = ++mSeq;
-                    return (T) mVals[i];
+                Entry<T> e = mSlots.get(i);
+                Object curObj = (e != null) ? e.ref.get() : null;
+                if (e != null && e.scPtr == scPtr && curObj == keyObj) {
+                    e.touchSeq = mSeq.incrementAndGet();
+                    return e.val;
                 }
-                if (curObj == null || mPtrs[i] == 0L) {
+                if (e == null || curObj == null || e.scPtr == 0L) {
+                    if (e != null && curObj == null) {
+                        mSlots.lazySet(i, null);
+                    }
                     if (freeIdx == -1) freeIdx = i;
-                } else if (mPtrs[i] == scPtr) {
+                } else if (e.scPtr == scPtr) {
                     // Recycled native pointer now belongs to a different object -> reuse same slot cleanly.
                     freeIdx = i;
                     break;
                 }
-                if (mTouchSeq[i] < oldestSeq) {
-                    oldestSeq = mTouchSeq[i];
+                if (e != null && e.touchSeq < oldestSeq) {
+                    oldestSeq = e.touchSeq;
                     oldestIdx = i;
                 }
             }
             int slot = (freeIdx >= 0) ? freeIdx : oldestIdx;
             T created = factory.create();
-            mVals[slot] = created;
-            mRefs[slot] = new WeakReference<Object>(keyObj);
-            mTouchSeq[slot] = ++mSeq;
-            mPtrs[slot] = scPtr;
+            long seq = mSeq.incrementAndGet();
+            mSlots.set(slot, new Entry<T>(scPtr, keyObj, created, seq));
             return created;
         }
     }
@@ -97,13 +102,11 @@ final class SurfStateRing<T> {
         if (keyObj == null && scPtr == 0L) return;
         synchronized (mWriteLock) {
             for (int i = 0; i < mCap; i++) {
-                WeakReference<Object> ref = mRefs[i];
-                Object curObj = (ref != null) ? ref.get() : null;
-                if ((scPtr != 0L && mPtrs[i] == scPtr) || (keyObj != null && curObj == keyObj)) {
-                    mPtrs[i] = 0L;
-                    mRefs[i] = null;
-                    mVals[i] = null;
-                    mTouchSeq[i] = 0L;
+                Entry<T> e = mSlots.get(i);
+                if (e == null) continue;
+                Object curObj = e.ref.get();
+                if ((scPtr != 0L && e.scPtr == scPtr) || (keyObj != null && curObj == keyObj)) {
+                    mSlots.set(i, null);
                 }
             }
         }

@@ -31,6 +31,10 @@ public final class ParallelLaunchUnlockerTest {
                 "second overlapping enter (1 -> 2) should skip redundant setLayerType(2)");
         check(rc.getRefCount(viewA) == 2, "refcount should be 2");
 
+        check(rc.onSetLayerType(viewA, 1, 75L),
+                "LAYER_TYPE_SOFTWARE (1) must never be suppressed or mutate HARDWARE refcount");
+        check(rc.getRefCount(viewA) == 2, "refcount stays 2 across LAYER_TYPE_SOFTWARE");
+
         check(!rc.onSetLayerType(viewA, 0, 100L),
                 "first exit (2 -> 1) must suppress reset(0) while overlapping transition runs");
         check(rc.getRefCount(viewA) == 1, "refcount should be 1");

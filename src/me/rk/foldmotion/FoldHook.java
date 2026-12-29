@@ -1475,18 +1475,27 @@ public class FoldHook implements IXposedHookLoadPackage {
                         float queryIconCx = curRect.centerX() + wsScrollOffset;
                         float queryIconCy = curRect.centerY() + drawerYOffset;
 
-                        long winFadeStart = sWinFadeStartNs;
-                        long winVisStart = sWinVisibleStartNs;
-                        long winOpaque = sWinOpaqueNs;
-                        long winLastCrop = sWinLastCropNs;
-                        float winCloseAlpha = sWinCloseAlpha;
-                        long winCloseAlphaNs = sWinCloseAlphaNs;
+                        boolean usedRustIconSync = FoldMath.isLoaded() && scPtr != 0L;
+                        long winFadeStart = 0L;
+                        long winVisStart = 0L;
+                        long winOpaque = 0L;
+                        long winLastCrop = 0L;
+                        float winCloseAlpha = 1.0f;
+                        long winCloseAlphaNs = 0L;
                         boolean matchedWinSlab = false;
-                        if (FoldMath.isLoaded() && scPtr != 0L) {
+                        boolean iconWidgetSession;
+                        float iconStartSpan = normSpan;
+
+                        if (usedRustIconSync) {
                             long[] sLongs = TL_ICON_SYNC_LONGS.get();
                             float[] sFloats = TL_ICON_SYNC_FLOATS.get();
                             int growBit = FoldMath.nativeQueryIconSync(
                                     scPtr, queryIconCx, queryIconCy, normSpan, isOpen ? 1 : 0, nowNs, sLongs, sFloats);
+                            if (!isOpen && growBit != 0) {
+                                isOpen = true;
+                                FoldMath.nativeQueryIconSync(
+                                        scPtr, queryIconCx, queryIconCy, normSpan, 1, nowNs, sLongs, sFloats);
+                            }
                             if (sLongs[0] > 0L || sLongs[1] > 0L || sLongs[2] > 0L) {
                                 winFadeStart = sLongs[0];
                                 winVisStart = sLongs[1];
@@ -1498,51 +1507,75 @@ public class FoldHook implements IXposedHookLoadPackage {
                                 winCloseAlpha = sFloats[0];
                                 winCloseAlphaNs = nowNs;
                             }
-                            if (!isOpen && growBit != 0) {
-                                isOpen = true;
-                                FoldMath.nativeQueryIconSync(
-                                        scPtr, queryIconCx, queryIconCy, normSpan, 1, nowNs, sLongs, sFloats);
-                                if (sLongs[0] > 0L || sLongs[1] > 0L || sLongs[2] > 0L) {
-                                    winFadeStart = sLongs[0];
-                                    winVisStart = sLongs[1];
-                                    winOpaque = sLongs[2];
-                                    winLastCrop = nowNs;
-                                    matchedWinSlab = true;
+                            SurfState stMeta = getOrCreateSurfState(sc, normSpan, isOpen ? 1f : -1f, false);
+                            if (stMeta != null) {
+                                if ((nowNs - stMeta.lastActiveEffectNs) > 220_000_000L) {
+                                    stMeta.holdAnchorSx = normSpan;
+                                    stMeta.isWidgetTarget = false;
                                 }
+                                stMeta.lastActiveEffectNs = nowNs;
+                                iconStartSpan = stMeta.holdAnchorSx;
+                                boolean recentOpenW = isOpen && sActiveWidgetOpenEndSx > 0.18f
+                                        && (nowNs - sWidgetOpenSetNs) < 2_500_000_000L;
+                                boolean recentCloseW = !isOpen && sActiveWidgetCloseEndSx > 0.18f
+                                        && (nowNs - sWidgetCloseSetNs) < 2_500_000_000L;
+                                boolean nonSquareBuf = iw > 0 && ih > 0
+                                        && Math.abs(iw - ih) > Math.max(8, Math.min(iw, ih) / 8);
+                                int widgetBufMax = Math.round(Math.min(sw, sh) * 0.72f);
+                                boolean squareWidgetBuf = iw > 180 && ih > 180
+                                        && Math.min(iw, ih) < widgetBufMax
+                                        && (isOpen ? (iconStartSpan > 0.25f) : (normSpan > 0.22f));
+                                if (recentOpenW || recentCloseW || isActiveWidgetSession(isOpen, nowNs)
+                                        || nonSquareBuf || squareWidgetBuf) {
+                                    stMeta.isWidgetTarget = true;
+                                }
+                                iconWidgetSession = stMeta.isWidgetTarget;
+                            } else {
+                                iconWidgetSession = isActiveWidgetSession(isOpen, nowNs);
                             }
+                        } else {
+                            winFadeStart = sWinFadeStartNs;
+                            winVisStart = sWinVisibleStartNs;
+                            winOpaque = sWinOpaqueNs;
+                            winLastCrop = sWinLastCropNs;
+                            winCloseAlpha = sWinCloseAlpha;
+                            winCloseAlphaNs = sWinCloseAlphaNs;
+                            boolean freshIconSession = (nowNs - sLastIconSpanNs) > 220_000_000L;
+                            if (freshIconSession) {
+                                sIconGrowingOpen = false;
+                                sIconStartSpan = normSpan;
+                                sIconIsWidgetSession = false;
+                            } else if (normSpan > sLastIconNormSpan + 0.0012f) {
+                                sIconGrowingOpen = true;
+                            } else if (normSpan < sLastIconNormSpan - 0.0012f) {
+                                sIconGrowingOpen = false;
+                            }
+                            sLastIconNormSpan = normSpan;
+                            sLastIconSpanNs = nowNs;
+                            if (!isOpen && (sIconGrowingOpen
+                                    || ((nowNs - sLastWinDirNs) < 120_000_000L && sLastWinIsOpen))) {
+                                isOpen = true;
+                            }
+                            boolean recentOpenW = isOpen && sActiveWidgetOpenEndSx > 0.18f
+                                    && (nowNs - sWidgetOpenSetNs) < 2_500_000_000L;
+                            boolean recentCloseW = !isOpen && sActiveWidgetCloseEndSx > 0.18f
+                                    && (nowNs - sWidgetCloseSetNs) < 2_500_000_000L;
+                            boolean nonSquareBuf = iw > 0 && ih > 0
+                                    && Math.abs(iw - ih) > Math.max(8, Math.min(iw, ih) / 8);
+                            int widgetBufMax = Math.round(Math.min(sw, sh) * 0.72f);
+                            boolean squareWidgetBuf = iw > 180 && ih > 180
+                                    && Math.min(iw, ih) < widgetBufMax
+                                    && (isOpen ? (sIconStartSpan > 0.25f) : (normSpan > 0.22f));
+                            if (recentOpenW || recentCloseW || isActiveWidgetSession(isOpen, nowNs)
+                                    || nonSquareBuf || squareWidgetBuf) {
+                                sIconIsWidgetSession = true;
+                            }
+                            iconWidgetSession = sIconIsWidgetSession;
                         }
 
                         boolean freshIconSession = (nowNs - sLastIconSpanNs) > 220_000_000L;
-                        if (freshIconSession) {
-                            sIconGrowingOpen = false;
-                            sIconStartSpan = normSpan;
-                            sIconIsWidgetSession = false;
-                        } else if (normSpan > sLastIconNormSpan + 0.0012f) {
-                            sIconGrowingOpen = true;
-                        } else if (normSpan < sLastIconNormSpan - 0.0012f) {
-                            sIconGrowingOpen = false;
-                        }
-                        sLastIconNormSpan = normSpan;
-                        sLastIconSpanNs = nowNs;
-                        if (!isOpen && (sIconGrowingOpen
-                                || ((nowNs - sLastWinDirNs) < 120_000_000L && sLastWinIsOpen))) {
-                            isOpen = true;
-                        }
-                        boolean recentOpenW = isOpen && sActiveWidgetOpenEndSx > 0.18f
-                                && (nowNs - sWidgetOpenSetNs) < 2_500_000_000L;
-                        boolean recentCloseW = !isOpen && sActiveWidgetCloseEndSx > 0.18f
-                                && (nowNs - sWidgetCloseSetNs) < 2_500_000_000L;
-                        boolean nonSquareBuf = iw > 0 && ih > 0
-                                && Math.abs(iw - ih) > Math.max(8, Math.min(iw, ih) / 8);
-                        int widgetBufMax = Math.round(Math.min(sw, sh) * 0.72f);
-                        boolean squareWidgetBuf = iw > 180 && ih > 180
-                                && Math.min(iw, ih) < widgetBufMax
-                                && (isOpen ? (sIconStartSpan > 0.25f) : (normSpan > 0.22f));
-                        if (recentOpenW || recentCloseW || isActiveWidgetSession(isOpen, nowNs)
-                                || nonSquareBuf || squareWidgetBuf) {
-                            sIconIsWidgetSession = true;
-                        }
-                        boolean largeWidgetLayer = sIconIsWidgetSession;
+                        if (usedRustIconSync) sLastIconSpanNs = nowNs;
+                        boolean largeWidgetLayer = iconWidgetSession;
                         if (largeWidgetLayer) {
                             resetIconLayerEffectsIfNeeded(tx, props, sc);
                             return;
@@ -1617,7 +1650,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                             return;
                         }
 
-                        if (!matchedWinSlab) {
+                        if (!usedRustIconSync) {
                             if (isOpen && (nowNs - sWinLastCropNs) > 180_000_000L) {
                                 sWinFadeStartNs = 0L;
                                 sWinVisibleStartNs = 0L;
@@ -5101,65 +5134,67 @@ public class FoldHook implements IXposedHookLoadPackage {
     }
 
     private static void releaseColdThumbSurfaceNow() {
-        cancelColdThumbFade();
-        SurfaceControl prevAttached = sColdThumbAttachedSc;
-        sPreStartTapGen.incrementAndGet();
-        sColdPreStartActive = false;
-        sColdPreStartPrepared = false;
-        sWarmPreStartPrepared = false;
-        sPreStartShownForTap = false;
-        sColdThumbAttachedSc = null;
-        sColdShowDirectParent = null;
+        synchronized (sPaintLock) {
+            cancelColdThumbFade();
+            SurfaceControl prevAttached = sColdThumbAttachedSc;
+            sPreStartTapGen.incrementAndGet();
+            sColdPreStartActive = false;
+            sColdPreStartPrepared = false;
+            sWarmPreStartPrepared = false;
+            sPreStartShownForTap = false;
+            sColdThumbAttachedSc = null;
+            sColdShowDirectParent = null;
 
-        SurfaceControl curThumb = null;
-        if (mGetThumbSc != null) {
-            try {
-                Object obj = mGetThumbSc.invoke(null);
-                if (obj instanceof SurfaceControl) curThumb = (SurfaceControl) obj;
-            } catch (Throwable ignored) {}
-        }
-
-        java.util.ArrayList<SurfaceControl> cleanList = new java.util.ArrayList<SurfaceControl>();
-        if (prevAttached != null && prevAttached.isValid()) cleanList.add(prevAttached);
-        synchronized (sTrackedColdThumbs) {
-            for (int i = 0; i < sTrackedColdThumbs.size(); i++) {
-                SurfaceControl sc = sTrackedColdThumbs.get(i).get();
-                if (sc != null && sc.isValid() && sc != prevAttached) {
-                    cleanList.add(sc);
-                }
+            SurfaceControl curThumb = null;
+            if (mGetThumbSc != null) {
+                try {
+                    Object obj = mGetThumbSc.invoke(null);
+                    if (obj instanceof SurfaceControl) curThumb = (SurfaceControl) obj;
+                } catch (Throwable ignored) {}
             }
-            sTrackedColdThumbs.clear();
-        }
 
-        if (mForceReleaseThumb != null) {
-            try {
-                mForceReleaseThumb.invoke(null);
-            } catch (Throwable ignored) {}
-        }
-        if (!cleanList.isEmpty()) {
-            SurfaceControl.Transaction tx = null;
-            try {
-                tx = new SurfaceControl.Transaction();
-                for (int i = 0; i < cleanList.size(); i++) {
-                    SurfaceControl sc = cleanList.get(i);
-                    if (sc == null || !sc.isValid()) continue;
-                    clearColdThumbSurfState(sc);
-                    if (sWarpSupported && mSetWarpEffect != null) {
-                        try { mSetWarpEffect.invoke(tx, sc, false, IDENTITY_WARP_24); } catch (Throwable ignored) {}
-                    }
-                    if (sMatrix4x4Supported && mTxSetMatrix4x4 != null) {
-                        try { mTxSetMatrix4x4.invoke(tx, sc, IDENTITY_16); } catch (Throwable ignored) {}
-                    }
-                    tx.hide(sc);
-                    if (sc != curThumb) {
-                        tx.remove(sc);
+            java.util.ArrayList<SurfaceControl> cleanList = new java.util.ArrayList<SurfaceControl>();
+            if (prevAttached != null && prevAttached.isValid()) cleanList.add(prevAttached);
+            synchronized (sTrackedColdThumbs) {
+                for (int i = 0; i < sTrackedColdThumbs.size(); i++) {
+                    SurfaceControl sc = sTrackedColdThumbs.get(i).get();
+                    if (sc != null && sc.isValid() && sc != prevAttached) {
+                        cleanList.add(sc);
                     }
                 }
-                tx.apply();
-            } catch (Throwable ignored) {
-            } finally {
-                if (tx != null) {
-                    try { tx.close(); } catch (Throwable ignored) {}
+                sTrackedColdThumbs.clear();
+            }
+
+            if (mForceReleaseThumb != null) {
+                try {
+                    mForceReleaseThumb.invoke(null);
+                } catch (Throwable ignored) {}
+            }
+            if (!cleanList.isEmpty()) {
+                SurfaceControl.Transaction tx = null;
+                try {
+                    tx = new SurfaceControl.Transaction();
+                    for (int i = 0; i < cleanList.size(); i++) {
+                        SurfaceControl sc = cleanList.get(i);
+                        if (sc == null || !sc.isValid()) continue;
+                        clearColdThumbSurfState(sc);
+                        if (sWarpSupported && mSetWarpEffect != null) {
+                            try { mSetWarpEffect.invoke(tx, sc, false, IDENTITY_WARP_24); } catch (Throwable ignored) {}
+                        }
+                        if (sMatrix4x4Supported && mTxSetMatrix4x4 != null) {
+                            try { mTxSetMatrix4x4.invoke(tx, sc, IDENTITY_16); } catch (Throwable ignored) {}
+                        }
+                        tx.hide(sc);
+                        if (sc != curThumb) {
+                            tx.remove(sc);
+                        }
+                    }
+                    tx.apply();
+                } catch (Throwable ignored) {
+                } finally {
+                    if (tx != null) {
+                        try { tx.close(); } catch (Throwable ignored) {}
+                    }
                 }
             }
         }

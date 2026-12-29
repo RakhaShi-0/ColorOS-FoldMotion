@@ -1190,8 +1190,19 @@ extern "C" fn find_libgui_phdr_cb(
             return 0;
         }
         let inf = &*info;
-        if !cstr_ends_with(inf.dlpi_name, b"/libgui.so") && !cstr_ends_with(inf.dlpi_name, b"libgui.so") {
-            return 0;
+        if !cstr_ends_with(inf.dlpi_name, b"/libgui.so") {
+            let name_ptr = inf.dlpi_name;
+            if name_ptr.is_null() {
+                return 0;
+            }
+            let mut len = 0usize;
+            while *name_ptr.add(len) != 0 && len < 256 {
+                len += 1;
+            }
+            let bytes = std::slice::from_raw_parts(name_ptr as *const u8, len);
+            if bytes != b"libgui.so" {
+                return 0;
+            }
         }
         if inf.dlpi_phdr.is_null() {
             return 0;
@@ -1926,13 +1937,15 @@ impl SurfaceFxSlab {
         out
     }
 
-    pub fn read_fx_into(&self, sc_ptr: u64, out42: &mut [f32; 42]) -> i32 {
+    pub fn read_fx_into(&mut self, sc_ptr: u64, now_ns: u64, out42: &mut [f32; 42]) -> i32 {
         out42.fill(0.0);
         if sc_ptr == 0 {
             return 0;
         }
-        for s in self.slots.iter() {
-            if s.sc_ptr == sc_ptr {
+        for i in 0..self.slots.len() {
+            if self.slots[i].sc_ptr == sc_ptr {
+                self.check_stale(i, now_ns);
+                let s = &self.slots[i];
                 let mut flags = 0i32;
                 if s.has_m16 {
                     flags |= 1;
@@ -1958,6 +1971,30 @@ impl SurfaceFxSlab {
             if s.sc_ptr == sc_ptr {
                 *s = FxSlot::empty();
             }
+        }
+    }
+}
+
+#[repr(C)]
+struct LibcTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+extern "C" {
+    fn clock_gettime(clk_id: i32, tp: *mut LibcTimespec) -> i32;
+}
+
+#[inline(always)]
+fn monotonic_now_ns() -> u64 {
+    let mut ts = LibcTimespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe {
+        if clock_gettime(1, &mut ts as *mut LibcTimespec) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+            (ts.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec as u64)
+        } else {
+            0
         }
     }
 }
@@ -2017,13 +2054,16 @@ impl SpringClockSlab {
                 let slot = &mut self.slots[i];
                 slot.touch_seq = self.seq;
                 let dt = real_ms - slot.last_real_ms;
-                if dt <= 0 {
+                if slot.last_real_ms == 0 || dt <= 0 || dt >= 2500 {
+                    slot.last_real_ms = real_ms;
+                    slot.virtual_ms = real_ms;
+                    slot.frac_rem = 0.0;
                     return slot.virtual_ms;
                 }
-                let dt_clamped = dt.min(64) as f64;
+                let dt_clamped = dt.min(48) as f64;
                 let scaled = dt_clamped * rate + slot.frac_rem;
-                let adv = scaled.floor() as i64;
-                slot.frac_rem = scaled - (adv as f64);
+                let adv = (scaled.floor() as i64).max(1);
+                slot.frac_rem = (scaled - (adv as f64)).max(0.0);
                 slot.last_real_ms = real_ms;
                 slot.virtual_ms += adv;
                 return slot.virtual_ms;
@@ -2376,8 +2416,8 @@ pub extern "C" fn Java_me_rk_foldmotion_FoldMath_nativeReadSurfaceFx(
     let mut out42 = [0.0f32; 42];
     let flags = if sc_ptr == 0 {
         0
-    } else if let Ok(slab) = SURFACE_FX_SLAB.lock() {
-        slab.read_fx_into(sc_ptr as u64, &mut out42)
+    } else if let Ok(mut slab) = SURFACE_FX_SLAB.lock() {
+        slab.read_fx_into(sc_ptr as u64, monotonic_now_ns(), &mut out42)
     } else {
         0
     };
@@ -2481,10 +2521,11 @@ mod tests {
         }
         // First 6 evicted by LRU; 7..=70 preserved
         let mut out42 = [0.0f32; 42];
-        assert_eq!(slab.read_fx_into(1 * 0x100, &mut out42), 0);
-        assert_eq!(slab.read_fx_into(6 * 0x100, &mut out42), 0);
+        let now_ns = 100_000_000u64;
+        assert_eq!(slab.read_fx_into(1 * 0x100, now_ns, &mut out42), 0);
+        assert_eq!(slab.read_fx_into(6 * 0x100, now_ns, &mut out42), 0);
         for i in 7u64..=70 {
-            let flags = slab.read_fx_into(i * 0x100, &mut out42);
+            let flags = slab.read_fx_into(i * 0x100, now_ns, &mut out42);
             assert_eq!(flags, 3);
             assert_eq!(out42[0], 3.0);
             assert_eq!(out42[1], i as f32);
@@ -2497,21 +2538,27 @@ mod tests {
     fn test_slab_resets_stale_reused_pointer() {
         let mut slab = SurfaceFxSlab::new();
         let sc = 0xDEAD_BEEFu64;
-        slab.record_win_fade(sc, 300.0, 600.0, true, 123, 456, 789, 0.5, 0.8, 1_000_000_000);
+        let t0 = 1_000_000_000u64;
+        slab.record_win_fade(sc, 300.0, 600.0, true, 123, 456, 789, 0.5, 0.8, t0);
         let mut m = [0.0f32; 16];
         m[0] = 2.0;
         let warp = [0.25f32; 24];
-        slab.record_fx(sc, 1_000_000_000, true, &m, true, &warp, KIND_WIN, 300.0, 600.0, true);
+        slab.record_fx(sc, t0, true, &m, true, &warp, KIND_WIN, 300.0, 600.0, true);
 
-        // Reuse > 2s later auto-clears stale fields
-        let matched = slab.query_icon_sync(sc + 0x40, 305.0, 605.0, 0.4, true, 3_500_000_000);
+        let mut out42 = [0.0f32; 42];
+        // Fresh read within 2s succeeds
+        assert_eq!(slab.read_fx_into(sc, t0 + 100_000_000, &mut out42), 3);
+
+        // Reuse > 2s later auto-clears stale fields on SAME pointer sc
+        assert_eq!(slab.read_fx_into(sc, t0 + 2_500_000_000, &mut out42), 0);
+        let matched = slab.query_icon_sync(sc, 305.0, 605.0, 0.4, true, t0 + 2_600_000_000);
         assert_eq!(matched.win_fade_start_ns, 0);
 
-        // And explicit clear removes FX slot immediately
-        let mut out42 = [0.0f32; 42];
-        assert_eq!(slab.read_fx_into(sc, &mut out42), 3);
+        // And explicit clear removes active FX slot immediately
+        slab.record_fx(sc, t0 + 2_700_000_000, true, &m, true, &warp, KIND_WIN, 300.0, 600.0, true);
+        assert_eq!(slab.read_fx_into(sc, t0 + 2_710_000_000, &mut out42), 3);
         slab.clear_slot(sc);
-        assert_eq!(slab.read_fx_into(sc, &mut out42), 0);
+        assert_eq!(slab.read_fx_into(sc, t0 + 2_720_000_000, &mut out42), 0);
     }
 
     #[test]
@@ -2543,19 +2590,28 @@ mod tests {
         let mut clocks = SpringClockSlab::new();
         assert_eq!(clocks.step(1, 0, 0.25), 0);
         assert_eq!(clocks.step(1, 1000, 1.0), 1000);
-        // 0.25x scaling across 40 concurrent animators with fractional accumulation
+        // 0.25x scaling across 40 concurrent animators with 1ms minimum step
         for id in 10..50 {
             assert_eq!(clocks.step(id, 1000, 0.25), 1000);
-            assert_eq!(clocks.step(id, 1010, 0.25), 1002); // +2.5ms
-            assert_eq!(clocks.step(id, 1020, 0.25), 1005); // +2.5ms -> 5.0ms
+            assert_eq!(clocks.step(id, 1002, 0.25), 1001); // max(1, floor(0.5)) = 1ms
+            assert_eq!(clocks.step(id, 1012, 0.25), 1003); // 10*0.25 = 2.5 -> 2ms
         }
+        // >= 2500ms idle gap resets virtual clock to real_ms even on reused hash id
+        assert_eq!(clocks.step(49, 4000, 0.25), 4000);
     }
 
     #[test]
     fn test_direct_entrypoints_reject_null_ptrs() {
         assert_eq!(direct_apply_alpha(0, 0x1000, 1.0), 0);
         assert_eq!(direct_apply_alpha(0x1000, 0, 1.0), 0);
+        assert_eq!(direct_apply_corner(0, 0x1000, 10.0, 1.0, 0, false), 0);
+        assert_eq!(direct_apply_corner(0x1000, 0, 10.0, 1.0, 0, false), 0);
+        assert_eq!(direct_apply_matrix_pos(0, 0x1000, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0), 0);
+        assert_eq!(direct_apply_matrix_pos(0x1000, 0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0), 0);
+        assert_eq!(direct_apply_crop(0, 0x1000, 0, 0, 100, 100), 0);
+        assert_eq!(direct_apply_crop(0x1000, 0, 0, 0, 100, 100), 0);
         assert_eq!(commit_thumb_handoff(0, 0x2000, 1080, 2408), 0);
+        assert_eq!(commit_thumb_alpha(0, 0.5, false), 0);
         assert_eq!(commit_reset_surface(0, true, true), 0);
     }
 }

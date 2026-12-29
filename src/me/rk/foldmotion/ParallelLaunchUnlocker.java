@@ -54,11 +54,12 @@ public final class ParallelLaunchUnlocker {
         /**
          * Returns true if the underlying View.setLayerType(layerType, paint) should execute.
          * Returns false to suppress redundant enter (1 -> 2+) or premature exit (2+ -> 1).
+         * Non-hardware/non-none layer types (e.g. LAYER_TYPE_SOFTWARE = 1) pass through untouched.
          */
         public synchronized boolean onSetLayerType(Object view, int layerType, long nowMs) {
-            if (view == null) return true;
+            if (view == null || (layerType != 0 && layerType != 2)) return true;
             Entry e = mMap.get(view);
-            if (layerType != 0) {
+            if (layerType == 2) {
                 if (e == null) {
                     e = new Entry();
                     mMap.put(view, e);
@@ -132,40 +133,42 @@ public final class ParallelLaunchUnlocker {
             this.mEvictListener = evictListener;
         }
 
-        public synchronized boolean release(Object holder, int width, int height, long nowMs) {
+        public boolean release(Object holder, int width, int height, long nowMs) {
             if (holder == null || width <= 0 || height <= 0) return false;
-            mSeq++;
-            for (int i = 0; i < mCount; i++) {
-                if (mSlots[i].holder == holder) {
-                    mSlots[i].width = width;
-                    mSlots[i].height = height;
-                    mSlots[i].lastTouchSeq = (nowMs > 0L) ? ((nowMs << 16) ^ (mSeq & 0xFFFFL)) : mSeq;
-                    return true;
-                }
-            }
             Object evicted = null;
-            if (mCount >= mCapacity) {
-                int oldestIdx = 0;
-                long minSeq = mSlots[0].lastTouchSeq;
-                for (int i = 1; i < mCount; i++) {
-                    if (mSlots[i].lastTouchSeq < minSeq) {
-                        minSeq = mSlots[i].lastTouchSeq;
-                        oldestIdx = i;
+            synchronized (this) {
+                mSeq++;
+                for (int i = 0; i < mCount; i++) {
+                    if (mSlots[i].holder == holder) {
+                        mSlots[i].width = width;
+                        mSlots[i].height = height;
+                        mSlots[i].lastTouchSeq = (nowMs > 0L) ? ((nowMs << 16) ^ (mSeq & 0xFFFFL)) : mSeq;
+                        return true;
                     }
                 }
-                evicted = mSlots[oldestIdx].holder;
-                Slot s = mSlots[oldestIdx];
-                s.holder = holder;
-                s.width = width;
-                s.height = height;
-                s.lastTouchSeq = (nowMs > 0L) ? ((nowMs << 16) ^ (mSeq & 0xFFFFL)) : mSeq;
-            } else {
-                Slot s = new Slot();
-                s.holder = holder;
-                s.width = width;
-                s.height = height;
-                s.lastTouchSeq = (nowMs > 0L) ? ((nowMs << 16) ^ (mSeq & 0xFFFFL)) : mSeq;
-                mSlots[mCount++] = s;
+                if (mCount >= mCapacity) {
+                    int oldestIdx = 0;
+                    long minSeq = mSlots[0].lastTouchSeq;
+                    for (int i = 1; i < mCount; i++) {
+                        if (mSlots[i].lastTouchSeq < minSeq) {
+                            minSeq = mSlots[i].lastTouchSeq;
+                            oldestIdx = i;
+                        }
+                    }
+                    evicted = mSlots[oldestIdx].holder;
+                    Slot s = mSlots[oldestIdx];
+                    s.holder = holder;
+                    s.width = width;
+                    s.height = height;
+                    s.lastTouchSeq = (nowMs > 0L) ? ((nowMs << 16) ^ (mSeq & 0xFFFFL)) : mSeq;
+                } else {
+                    Slot s = new Slot();
+                    s.holder = holder;
+                    s.width = width;
+                    s.height = height;
+                    s.lastTouchSeq = (nowMs > 0L) ? ((nowMs << 16) ^ (mSeq & 0xFFFFL)) : mSeq;
+                    mSlots[mCount++] = s;
+                }
             }
             if (evicted != null && mEvictListener != null) {
                 mEvictListener.onEvict(evicted);
@@ -196,15 +199,24 @@ public final class ParallelLaunchUnlocker {
             return mCount;
         }
 
-        public synchronized void clear() {
-            for (int i = 0; i < mCount; i++) {
-                Object h = mSlots[i].holder;
-                mSlots[i] = null;
-                if (h != null && mEvictListener != null) {
-                    mEvictListener.onEvict(h);
+        public void clear() {
+            Object[] toEvict = null;
+            int n = 0;
+            synchronized (this) {
+                if (mCount > 0) {
+                    toEvict = new Object[mCount];
+                    for (int i = 0; i < mCount; i++) {
+                        toEvict[n++] = mSlots[i].holder;
+                        mSlots[i] = null;
+                    }
+                    mCount = 0;
                 }
             }
-            mCount = 0;
+            if (toEvict != null && mEvictListener != null) {
+                for (int i = 0; i < n; i++) {
+                    if (toEvict[i] != null) mEvictListener.onEvict(toEvict[i]);
+                }
+            }
         }
     }
 
@@ -362,7 +374,10 @@ public final class ParallelLaunchUnlocker {
     // =========================================================================
 
     private static final HardwareLayerRefCounter sLayerRefCounter = new HardwareLayerRefCounter();
-    private static final MultiOpenGate sMultiOpenGate = new MultiOpenGate(MULTI_OPEN_MAX_CONCURRENT);
+    private static final WeakHashMap<Object, int[]> sLayerWatchdogGen = new WeakHashMap<Object, int[]>();
+    private static volatile android.os.Handler sMainHandler = null;
+    private static final MultiOpenGate sRemoteMultiOpenGate = new MultiOpenGate(MULTI_OPEN_MAX_CONCURRENT);
+    private static final MultiOpenGate sPreStartMultiOpenGate = new MultiOpenGate(MULTI_OPEN_MAX_CONCURRENT);
     private static final ThreadLocal<Boolean> TL_EVICTING_ICON = new ThreadLocal<Boolean>() {
         @Override protected Boolean initialValue() { return Boolean.FALSE; }
     };
@@ -419,6 +434,18 @@ public final class ParallelLaunchUnlocker {
 
     private ParallelLaunchUnlocker() {}
 
+    private static android.os.Handler getMainHandler() {
+        android.os.Handler h = sMainHandler;
+        if (h == null) {
+            android.os.Looper looper = android.os.Looper.getMainLooper();
+            if (looper != null) {
+                h = new android.os.Handler(looper);
+                sMainHandler = h;
+            }
+        }
+        return h;
+    }
+
     public static synchronized void install(final ClassLoader cl) {
         if (sInstalled || cl == null) return;
         sInstalled = true;
@@ -444,15 +471,20 @@ public final class ParallelLaunchUnlocker {
                 protected void beforeHookedMethod(MethodHookParam param) {
                     if (!FoldConfig.sEnabled) return;
                     Object self = param.thisObject;
-                    if (self == null) return;
+                    if (!(self instanceof View)) return;
                     Class<?> cls = self.getClass();
                     if (cls != cOplusWorkspace && cls != cOplusDragLayer) return;
                     if (param.args == null || param.args.length < 1 || !(param.args[0] instanceof Integer)) {
                         return;
                     }
                     int requested = ((Integer) param.args[0]).intValue();
-                    if (!sLayerRefCounter.onSetLayerType(self, requested, SystemClock.uptimeMillis())) {
+                    if (requested != 0 && requested != 2) return;
+                    long nowMs = SystemClock.uptimeMillis();
+                    if (!sLayerRefCounter.onSetLayerType(self, requested, nowMs)) {
                         param.setResult(null);
+                    }
+                    if (requested == 2) {
+                        scheduleLayerWatchdog((View) self);
                     }
                 }
             });
@@ -461,6 +493,39 @@ public final class ParallelLaunchUnlocker {
             XposedBridge.log(TAG + ": [WARN] LayerRefCounter hook skip: " + t.getMessage());
             return false;
         }
+    }
+
+    private static void scheduleLayerWatchdog(final View view) {
+        if (view == null) return;
+        final android.os.Handler h = getMainHandler();
+        if (h == null) return;
+        final int gen;
+        synchronized (sLayerWatchdogGen) {
+            int[] box = sLayerWatchdogGen.get(view);
+            if (box == null) {
+                box = new int[1];
+                sLayerWatchdogGen.put(view, box);
+            }
+            gen = ++box[0];
+        }
+        final WeakReference<View> viewRef = new WeakReference<View>(view);
+        h.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                View v = viewRef.get();
+                if (v == null) return;
+                synchronized (sLayerWatchdogGen) {
+                    int[] box = sLayerWatchdogGen.get(v);
+                    if (box == null || box[0] != gen) return;
+                }
+                sLayerRefCounter.pruneExpired(SystemClock.uptimeMillis());
+                if (sLayerRefCounter.getRefCount(v) == 0) {
+                    try {
+                        v.setLayerType(0, null);
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }, HardwareLayerRefCounter.WATCHDOG_TIMEOUT_MS + 50L);
     }
 
     private static boolean[] installDepthHooks(ClassLoader cl) {
@@ -670,9 +735,10 @@ public final class ParallelLaunchUnlocker {
                                 } else {
                                     // Preserve existing holder in 6-slot pool instead of synchronous SurfaceControl destroy
                                     boolean curUsed = Boolean.TRUE.equals(mHolderIsUsed.invoke(curHolder));
-                                    if (!curUsed) {
-                                        sIconPool.release(curHolder, curW, curH, SystemClock.uptimeMillis());
+                                    if (curUsed) {
+                                        return;
                                     }
+                                    sIconPool.release(curHolder, curW, curH, SystemClock.uptimeMillis());
                                     targetField.set(param.thisObject, null);
                                 }
                             }
@@ -746,27 +812,32 @@ public final class ParallelLaunchUnlocker {
 
             if (fRtrMultiOpenId != null && mRauGetRemoteTransitionId != null && mRauGetMergedTransition != null) {
                 XposedBridge.hookAllMethods(rtrCls, "continueNextRemoteAnimDirectly", new XC_MethodHook() {
-                    private final ThreadLocal<Integer> mSavedId = new ThreadLocal<Integer>();
+                    private final ThreadLocal<int[]> mState = new ThreadLocal<int[]>();
 
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        mSavedId.set(null);
+                        mState.set(null);
                         if (!FoldConfig.sEnabled) return;
                         if (param.args == null || param.args.length < 2 || param.args[1] == null) return;
                         try {
                             AtomicInteger atom = (AtomicInteger) fRtrMultiOpenId.get(param.thisObject);
                             if (atom == null) return;
                             int curId = atom.get();
-                            if (curId == -1) return;
-
                             Object info = param.args[1];
                             int reqId = ((Integer) mRauGetRemoteTransitionId.invoke(null, info)).intValue();
                             Object merged = mRauGetMergedTransition.invoke(null, info);
                             boolean hidden = hasHiddenAppChange(info);
                             long nowMs = SystemClock.uptimeMillis();
-                            sMultiOpenGate.seedActiveIfAbsent(curId, nowMs);
-                            if (sMultiOpenGate.tryEnter(reqId, merged != null, hidden, nowMs)) {
-                                mSavedId.set(Integer.valueOf(curId));
+                            if (curId == -1) {
+                                if (merged != null && !hidden && reqId > 0) {
+                                    sRemoteMultiOpenGate.seedActiveIfAbsent(reqId, nowMs);
+                                    mState.set(new int[] { -1, reqId });
+                                }
+                                return;
+                            }
+                            sRemoteMultiOpenGate.seedActiveIfAbsent(curId, nowMs);
+                            if (sRemoteMultiOpenGate.tryEnter(reqId, merged != null, hidden, nowMs)) {
+                                mState.set(new int[] { curId, reqId });
                                 atom.set(-1);
                             }
                         } catch (Throwable ignored) {}
@@ -774,27 +845,41 @@ public final class ParallelLaunchUnlocker {
 
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        Integer saved = mSavedId.get();
-                        mSavedId.set(null);
-                        if (saved == null) return;
-                        try {
-                            AtomicInteger atom = (AtomicInteger) fRtrMultiOpenId.get(param.thisObject);
-                            if (atom != null && atom.get() == -1 && Boolean.FALSE.equals(param.getResult())) {
-                                atom.set(saved.intValue());
+                        int[] st = mState.get();
+                        mState.set(null);
+                        if (st == null) return;
+                        int savedCur = st[0];
+                        int enteredReq = st[1];
+                        if (!Boolean.TRUE.equals(param.getResult())) {
+                            if (enteredReq > 0) {
+                                sRemoteMultiOpenGate.onFinish(enteredReq);
                             }
-                        } catch (Throwable ignored) {}
+                            if (savedCur != -1) {
+                                try {
+                                    AtomicInteger atom = (AtomicInteger) fRtrMultiOpenId.get(param.thisObject);
+                                    if (atom != null && atom.get() == -1) {
+                                        atom.set(savedCur);
+                                    }
+                                } catch (Throwable ignored) {}
+                            }
+                        }
                     }
                 });
 
                 XposedBridge.hookAllMethods(rtrCls, "setMultiOpenTransitionId", new XC_MethodHook() {
                     @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
+                    protected void beforeHookedMethod(MethodHookParam param) {
                         if (param.args != null && param.args.length >= 1 && param.args[0] instanceof Integer) {
-                            int id = ((Integer) param.args[0]).intValue();
-                            if (id == -1) {
-                                sMultiOpenGate.pruneStale(SystemClock.uptimeMillis());
-                            } else if (id > 0) {
-                                sMultiOpenGate.seedActiveIfAbsent(id, SystemClock.uptimeMillis());
+                            int nextId = ((Integer) param.args[0]).intValue();
+                            if (nextId == -1) {
+                                try {
+                                    AtomicInteger atom = (AtomicInteger) fRtrMultiOpenId.get(param.thisObject);
+                                    int prevId = (atom != null) ? atom.get() : -1;
+                                    if (prevId > 0) sRemoteMultiOpenGate.onFinish(prevId);
+                                } catch (Throwable ignored) {}
+                                sRemoteMultiOpenGate.pruneStale(SystemClock.uptimeMillis());
+                            } else if (nextId > 0) {
+                                sRemoteMultiOpenGate.seedActiveIfAbsent(nextId, SystemClock.uptimeMillis());
                             }
                         }
                     }
@@ -803,32 +888,77 @@ public final class ParallelLaunchUnlocker {
 
             if (fMopMultiOpenAnimId != null && fMopLock != null) {
                 XposedBridge.hookAllMethods(mopCls, "preStartMultiOpenAnim", new XC_MethodHook() {
+                    private final ThreadLocal<int[]> mMopState = new ThreadLocal<int[]>();
+                    private final ThreadLocal<Lock> mHeldLock = new ThreadLocal<Lock>();
+
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
+                        mMopState.set(null);
+                        mHeldLock.set(null);
                         if (!FoldConfig.sEnabled) return;
                         if (param.args == null || param.args.length < 5) return;
+                        Lock lock = null;
+                        boolean lockAcquired = false;
                         try {
                             int transId = ((Integer) param.args[0]).intValue();
                             Object targets = param.args[3];
                             boolean hasTargets = (targets instanceof Object[]) && ((Object[]) targets).length > 0;
                             boolean hidden = hasHiddenAppChange(param.args[4]);
-                            Lock lock = (Lock) fMopLock.get(param.thisObject);
+                            lock = (Lock) fMopLock.get(param.thisObject);
                             AtomicInteger atom = (AtomicInteger) fMopMultiOpenAnimId.get(param.thisObject);
                             if (lock == null || atom == null) return;
                             lock.lock();
-                            try {
-                                int cur = atom.get();
-                                if (cur != -1) {
-                                    long nowMs = SystemClock.uptimeMillis();
-                                    sMultiOpenGate.seedActiveIfAbsent(cur, nowMs);
-                                    if (sMultiOpenGate.tryEnter(transId, hasTargets, hidden, nowMs)) {
-                                        atom.set(-1);
-                                    }
+                            lockAcquired = true;
+                            mHeldLock.set(lock);
+                            long nowMs = SystemClock.uptimeMillis();
+                            int cur = atom.get();
+                            if (cur == -1) {
+                                if (hasTargets && !hidden && transId > 0) {
+                                    sPreStartMultiOpenGate.seedActiveIfAbsent(transId, nowMs);
+                                    mMopState.set(new int[] { -1, transId });
                                 }
-                            } finally {
-                                lock.unlock();
+                                return;
                             }
-                        } catch (Throwable ignored) {}
+                            sPreStartMultiOpenGate.seedActiveIfAbsent(cur, nowMs);
+                            if (sPreStartMultiOpenGate.tryEnter(transId, hasTargets, hidden, nowMs)) {
+                                mMopState.set(new int[] { cur, transId });
+                                atom.set(-1);
+                            }
+                        } catch (Throwable t) {
+                            if (lockAcquired && lock != null) {
+                                mHeldLock.set(null);
+                                try { lock.unlock(); } catch (Throwable ignored) {}
+                            }
+                        }
+                    }
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        int[] st = mMopState.get();
+                        Lock lock = mHeldLock.get();
+                        mMopState.set(null);
+                        mHeldLock.set(null);
+                        try {
+                            if (st != null && !Boolean.TRUE.equals(param.getResult())) {
+                                int savedCur = st[0];
+                                int enteredId = st[1];
+                                if (enteredId > 0) {
+                                    sPreStartMultiOpenGate.onFinish(enteredId);
+                                }
+                                if (savedCur != -1) {
+                                    try {
+                                        AtomicInteger atom = (AtomicInteger) fMopMultiOpenAnimId.get(param.thisObject);
+                                        if (atom != null && atom.get() == -1) {
+                                            atom.set(savedCur);
+                                        }
+                                    } catch (Throwable ignored) {}
+                                }
+                            }
+                        } finally {
+                            if (lock != null) {
+                                try { lock.unlock(); } catch (Throwable ignored) {}
+                            }
+                        }
                     }
                 });
 
@@ -836,7 +966,7 @@ public final class ParallelLaunchUnlocker {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         if (param.args != null && param.args.length >= 1 && param.args[0] instanceof Integer) {
-                            sMultiOpenGate.onFinish(((Integer) param.args[0]).intValue());
+                            sPreStartMultiOpenGate.onFinish(((Integer) param.args[0]).intValue());
                         }
                     }
                 });
@@ -846,9 +976,9 @@ public final class ParallelLaunchUnlocker {
                         if (param.args != null && param.args.length >= 2
                                 && param.args[0] instanceof Integer && param.args[1] instanceof Boolean) {
                             if (Boolean.TRUE.equals(param.args[1])) {
-                                sMultiOpenGate.clear();
+                                sPreStartMultiOpenGate.clear();
                             } else {
-                                sMultiOpenGate.onFinish(((Integer) param.args[0]).intValue());
+                                sPreStartMultiOpenGate.onFinish(((Integer) param.args[0]).intValue());
                             }
                         }
                     }
@@ -856,7 +986,7 @@ public final class ParallelLaunchUnlocker {
                 XposedBridge.hookAllMethods(mopCls, "reset", new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        sMultiOpenGate.clear();
+                        sPreStartMultiOpenGate.clear();
                     }
                 });
             }

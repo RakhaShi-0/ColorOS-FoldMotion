@@ -17,16 +17,6 @@ final class OplusLauncherPerfHooks {
 
     static void install(ClassLoader cl) {
         int hooked = 0;
-        Thread resolvedMain = null;
-        try {
-            Looper ml = Looper.getMainLooper();
-            if (ml != null) {
-                Object th = ml.getClass().getMethod("getThread").invoke(ml);
-                if (th instanceof Thread) resolvedMain = (Thread) th;
-            }
-        } catch (Throwable ignored) {}
-        if (resolvedMain == null) resolvedMain = Thread.currentThread();
-        final Thread mainThread = resolvedMain;
 
         final XC_MethodHook voidSkip = new XC_MethodHook() {
             @Override
