@@ -2454,6 +2454,7 @@ public class FoldHook implements IXposedHookLoadPackage {
 
             OplusLauncherPerfHooks.install(cl);
             LaunchLatencyBooster.install(cl);
+            ParallelLaunchUnlocker.install(cl);
 
             XposedBridge.log(TAG + ": Hooked v1.0.4 SmoothCore + RustFrame"
                     + (fMSurface == null ? " [WARN: mSurface=null]" : ""));

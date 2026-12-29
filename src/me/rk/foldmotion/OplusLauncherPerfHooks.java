@@ -72,15 +72,13 @@ final class OplusLauncherPerfHooks {
             hooked += XposedBridge.hookAllMethods(launchRunnerCls, "sendStartDurationEvent", voidSkip).isEmpty() ? 0 : 1;
         } catch (Throwable ignored) {}
 
-        // 5) android.os.Debug.getCallers: OplusLauncher animation callbacks walk full thread stack for debug logs on UI thread
+        // 5) android.os.Debug.getCallers: OplusLauncher animation & blur callbacks (incl. ANIM_EXECUTOR) walk stack for logs
         try {
             Class<?> debugCls = Class.forName("android.os.Debug");
             XposedBridge.hookAllMethods(debugCls, "getCallers", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (Thread.currentThread() == mainThread) {
-                        param.setResult("");
-                    }
+                    param.setResult("");
                 }
             });
             hooked++;
