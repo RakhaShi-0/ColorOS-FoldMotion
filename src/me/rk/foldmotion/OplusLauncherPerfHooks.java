@@ -1,7 +1,5 @@
 package me.rk.foldmotion;
 
-import android.os.Looper;
-
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 

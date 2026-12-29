@@ -58,12 +58,21 @@ public final class ParallelLaunchUnlockerTest {
                 "expired watchdog (>1500ms) must reset refcount and permit LAYER_TYPE_NONE");
         check(rc.getRefCount(viewA) == 0, "refcount must reset to 0 on expiry");
 
-        // Also verify explicit pruneExpired
+        // Also verify explicit pruneExpired & pruneViewIfExpired (must NOT report already-released views)
         Object viewB = new Object();
         check(rc.onSetLayerType(viewB, 2, 2000L), "enter viewB at t=2000");
+        check(!rc.pruneViewIfExpired(viewB, 2500L), "viewB not expired at t=2500");
         check(rc.pruneExpired(2500L) == 0, "not expired yet at t=2500");
-        check(rc.pruneExpired(3600L) == 1, "expired at t=3600");
+        check(rc.pruneViewIfExpired(viewB, 3600L), "viewB expired at t=3600");
+        check(!rc.pruneViewIfExpired(viewB, 3601L), "viewB already cleared, must not trigger twice");
         check(rc.getRefCount(viewB) == 0, "viewB refcount reset after prune");
+
+        // Normal 2 -> 0 -> SOFTWARE(1) sequence must return pruneViewIfExpired == false at t+1600ms
+        Object viewC = new Object();
+        check(rc.onSetLayerType(viewC, 2, 4000L), "enter viewC at t=4000");
+        check(rc.onSetLayerType(viewC, 0, 4100L), "normal exit viewC at t=4100");
+        check(rc.onSetLayerType(viewC, 1, 4300L), "software layer on viewC at t=4300");
+        check(!rc.pruneViewIfExpired(viewC, 5600L), "already exited viewC must not expire and clobber LAYER_TYPE_SOFTWARE");
     }
 
     private static void testIconSurfacePool6SlotsReuseAndDimensionMatch() {

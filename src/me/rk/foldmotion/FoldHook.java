@@ -1485,6 +1485,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                         boolean matchedWinSlab = false;
                         boolean iconWidgetSession;
                         float iconStartSpan = normSpan;
+                        boolean freshIconSession = false;
 
                         if (usedRustIconSync) {
                             long[] sLongs = TL_ICON_SYNC_LONGS.get();
@@ -1509,7 +1510,8 @@ public class FoldHook implements IXposedHookLoadPackage {
                             }
                             SurfState stMeta = getOrCreateSurfState(sc, normSpan, isOpen ? 1f : -1f, false);
                             if (stMeta != null) {
-                                if ((nowNs - stMeta.lastActiveEffectNs) > 220_000_000L) {
+                                freshIconSession = (nowNs - stMeta.lastActiveEffectNs) > 220_000_000L;
+                                if (freshIconSession) {
                                     stMeta.holdAnchorSx = normSpan;
                                     stMeta.isWidgetTarget = false;
                                 }
@@ -1540,7 +1542,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                             winLastCrop = sWinLastCropNs;
                             winCloseAlpha = sWinCloseAlpha;
                             winCloseAlphaNs = sWinCloseAlphaNs;
-                            boolean freshIconSession = (nowNs - sLastIconSpanNs) > 220_000_000L;
+                            freshIconSession = (nowNs - sLastIconSpanNs) > 220_000_000L;
                             if (freshIconSession) {
                                 sIconGrowingOpen = false;
                                 sIconStartSpan = normSpan;
@@ -1573,8 +1575,6 @@ public class FoldHook implements IXposedHookLoadPackage {
                             iconWidgetSession = sIconIsWidgetSession;
                         }
 
-                        boolean freshIconSession = (nowNs - sLastIconSpanNs) > 220_000_000L;
-                        if (usedRustIconSync) sLastIconSpanNs = nowNs;
                         boolean largeWidgetLayer = iconWidgetSession;
                         if (largeWidgetLayer) {
                             resetIconLayerEffectsIfNeeded(tx, props, sc);

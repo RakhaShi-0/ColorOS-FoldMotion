@@ -85,6 +85,16 @@ public final class ParallelLaunchUnlocker {
             return false;
         }
 
+        public synchronized boolean pruneViewIfExpired(Object view, long nowMs) {
+            if (view == null) return false;
+            Entry e = mMap.get(view);
+            if (e != null && e.count > 0 && (nowMs - e.lastEnterMs) > WATCHDOG_TIMEOUT_MS) {
+                e.count = 0;
+                return true;
+            }
+            return false;
+        }
+
         public synchronized int pruneExpired(long nowMs) {
             int pruned = 0;
             Iterator<Entry> it = mMap.values().iterator();
@@ -462,10 +472,15 @@ public final class ParallelLaunchUnlocker {
                 + ", multiOpen=" + (multiOpenOk ? MULTI_OPEN_MAX_CONCURRENT : 0) + ")");
     }
 
+    private static volatile Method sViewGetLayerType = null;
+
     private static boolean installLayerRefCountHook(ClassLoader cl) {
         try {
             cOplusWorkspace = cl.loadClass("com.android.launcher3.OplusWorkspace");
             cOplusDragLayer = cl.loadClass("com.android.launcher3.OplusDragLayer");
+            try {
+                sViewGetLayerType = View.class.getMethod("getLayerType");
+            } catch (Throwable ignored) {}
             XposedBridge.hookAllMethods(View.class, "setLayerType", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
@@ -478,6 +493,10 @@ public final class ParallelLaunchUnlocker {
                         return;
                     }
                     int requested = ((Integer) param.args[0]).intValue();
+                    if (requested == 1) {
+                        cancelLayerWatchdog((View) self);
+                        return;
+                    }
                     if (requested != 0 && requested != 2) return;
                     long nowMs = SystemClock.uptimeMillis();
                     if (!sLayerRefCounter.onSetLayerType(self, requested, nowMs)) {
@@ -485,6 +504,8 @@ public final class ParallelLaunchUnlocker {
                     }
                     if (requested == 2) {
                         scheduleLayerWatchdog((View) self);
+                    } else if (sLayerRefCounter.getRefCount(self) == 0) {
+                        cancelLayerWatchdog((View) self);
                     }
                 }
             });
@@ -492,6 +513,16 @@ public final class ParallelLaunchUnlocker {
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": [WARN] LayerRefCounter hook skip: " + t.getMessage());
             return false;
+        }
+    }
+
+    private static void cancelLayerWatchdog(View view) {
+        if (view == null) return;
+        synchronized (sLayerWatchdogGen) {
+            int[] box = sLayerWatchdogGen.get(view);
+            if (box != null) {
+                box[0]++;
+            }
         }
     }
 
@@ -518,9 +549,15 @@ public final class ParallelLaunchUnlocker {
                     int[] box = sLayerWatchdogGen.get(v);
                     if (box == null || box[0] != gen) return;
                 }
-                sLayerRefCounter.pruneExpired(SystemClock.uptimeMillis());
-                if (sLayerRefCounter.getRefCount(v) == 0) {
+                if (sLayerRefCounter.pruneViewIfExpired(v, SystemClock.uptimeMillis())) {
                     try {
+                        Method glm = sViewGetLayerType;
+                        if (glm != null) {
+                            Object curType = glm.invoke(v);
+                            if (!(curType instanceof Integer) || ((Integer) curType).intValue() != 2) {
+                                return;
+                            }
+                        }
                         v.setLayerType(0, null);
                     } catch (Throwable ignored) {}
                 }
