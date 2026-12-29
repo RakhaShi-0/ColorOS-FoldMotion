@@ -406,8 +406,10 @@ public final class ParallelLaunchUnlocker {
     private static volatile Method mViewGetWindowToken = null;
     private static volatile Method mBinderIsAlive = null;
     private static volatile Method mWmSetZoomOut = null;
+    private static volatile Field fAppFeatureInst = null;
     private static volatile Method mIsDisableZoomOut = null;
     private static volatile Object sAppFeatureInst = null;
+    private static volatile Field fLauncherAnimConfigInst = null;
     private static volatile Method mIsLightAnim = null;
     private static volatile Object sLauncherAnimConfigInst = null;
     private static volatile Method mIsSupportZoomOut = null;
@@ -440,6 +442,8 @@ public final class ParallelLaunchUnlocker {
     private static volatile Method mTaskGetActivityType = null;
     private static volatile Field fTaskBaseActivity = null;
     private static volatile Method mCompGetClassName = null;
+    private static volatile Field fDpaCompanion = null;
+    private static volatile Method mDpaGetHiddenComp = null;
     private static volatile String sHiddenEntryClsName = null;
 
     private ParallelLaunchUnlocker() {}
@@ -599,15 +603,19 @@ public final class ParallelLaunchUnlocker {
             }
 
             try {
-                Class<?> featCls = cl.loadClass("com.android.common.util.AppFeatureUtils");
-                sAppFeatureInst = featCls.getField("INSTANCE").get(null);
+                Class<?> featCls = Class.forName("com.android.common.util.AppFeatureUtils", false, cl);
+                fAppFeatureInst = featCls.getField("INSTANCE");
                 mIsDisableZoomOut = featCls.getMethod("isDisableWallPaperZoomOut");
+            } catch (Throwable ignored) {}
 
-                Class<?> animCfgCls = cl.loadClass("com.android.common.util.LauncherAnimConfig");
-                sLauncherAnimConfigInst = animCfgCls.getField("INSTANCE").get(null);
+            try {
+                Class<?> animCfgCls = Class.forName("com.android.common.util.LauncherAnimConfig", false, cl);
+                fLauncherAnimConfigInst = animCfgCls.getField("INSTANCE");
                 mIsLightAnim = animCfgCls.getMethod("isAppTransitionByLightAnim");
+            } catch (Throwable ignored) {}
 
-                Class<?> optCls = cl.loadClass("com.android.common.config.FeatureOption");
+            try {
+                Class<?> optCls = Class.forName("com.android.common.config.FeatureOption", false, cl);
                 mIsSupportZoomOut = optCls.getMethod("getSIsSupportZoomOut");
 
                 Class<?> statefulCls = cl.loadClass("com.android.launcher3.statemanager.StatefulActivity");
@@ -656,13 +664,27 @@ public final class ParallelLaunchUnlocker {
                             return;
                         }
                         try {
-                            if (sAppFeatureInst != null && mIsDisableZoomOut != null
-                                    && Boolean.TRUE.equals(mIsDisableZoomOut.invoke(sAppFeatureInst))) {
+                            Object afi = sAppFeatureInst;
+                            if (afi == null && fAppFeatureInst != null) {
+                                try {
+                                    afi = fAppFeatureInst.get(null);
+                                    sAppFeatureInst = afi;
+                                } catch (Throwable ignored) {}
+                            }
+                            if (afi != null && mIsDisableZoomOut != null
+                                    && Boolean.TRUE.equals(mIsDisableZoomOut.invoke(afi))) {
                                 param.setResult(Boolean.FALSE);
                                 return;
                             }
-                            if (sLauncherAnimConfigInst != null && mIsLightAnim != null
-                                    && Boolean.TRUE.equals(mIsLightAnim.invoke(sLauncherAnimConfigInst))) {
+                            Object laci = sLauncherAnimConfigInst;
+                            if (laci == null && fLauncherAnimConfigInst != null) {
+                                try {
+                                    laci = fLauncherAnimConfigInst.get(null);
+                                    sLauncherAnimConfigInst = laci;
+                                } catch (Throwable ignored) {}
+                            }
+                            if (laci != null && mIsLightAnim != null
+                                    && Boolean.TRUE.equals(mIsLightAnim.invoke(laci))) {
                                 param.setResult(Boolean.FALSE);
                                 return;
                             }
@@ -838,13 +860,10 @@ public final class ParallelLaunchUnlocker {
                 mTaskGetActivityType = rtiCls.getMethod("getActivityType");
                 fTaskBaseActivity = findField(rtiCls, "baseActivity");
                 mCompGetClassName = ComponentName.class.getMethod("getClassName");
-                Class<?> dpaCompCls = cl.loadClass("com.android.launcher.filter.DeepProtectedAppsManager$Companion");
-                Object dpaComp = cl.loadClass("com.android.launcher.filter.DeepProtectedAppsManager")
-                        .getField("Companion").get(null);
-                Object hiddenComp = dpaCompCls.getMethod("getAppHiddenEntryComponent").invoke(dpaComp);
-                if (hiddenComp instanceof ComponentName) {
-                    sHiddenEntryClsName = (String) mCompGetClassName.invoke(hiddenComp);
-                }
+                Class<?> dpaCompCls = Class.forName("com.android.launcher.filter.DeepProtectedAppsManager$Companion", false, cl);
+                Class<?> dpaCls = Class.forName("com.android.launcher.filter.DeepProtectedAppsManager", false, cl);
+                fDpaCompanion = dpaCls.getField("Companion");
+                mDpaGetHiddenComp = dpaCompCls.getMethod("getAppHiddenEntryComponent");
             } catch (Throwable ignored) {}
 
             if (fRtrMultiOpenId != null && mRauGetRemoteTransitionId != null && mRauGetMergedTransition != null) {
@@ -1035,8 +1054,19 @@ public final class ParallelLaunchUnlocker {
     }
 
     private static boolean hasHiddenAppChange(Object transitionInfo) {
+        String hiddenCls = sHiddenEntryClsName;
+        if (hiddenCls == null && fDpaCompanion != null && mDpaGetHiddenComp != null && mCompGetClassName != null) {
+            try {
+                Object dpaComp = fDpaCompanion.get(null);
+                Object hiddenComp = (dpaComp != null) ? mDpaGetHiddenComp.invoke(dpaComp) : null;
+                if (hiddenComp instanceof ComponentName) {
+                    hiddenCls = (String) mCompGetClassName.invoke(hiddenComp);
+                    sHiddenEntryClsName = hiddenCls;
+                }
+            } catch (Throwable ignored) {}
+        }
         if (transitionInfo == null || mInfoGetChanges == null || mChangeGetTaskInfo == null
-                || mTaskGetActivityType == null || sHiddenEntryClsName == null) {
+                || mTaskGetActivityType == null || hiddenCls == null) {
             return true; // Fail safe if introspection is unavailable
         }
         try {
