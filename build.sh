@@ -28,7 +28,7 @@ if [ ! -f "$KEYSTORE" ]; then
 fi
 
 echo "[1/5] Compiling Rust native library (arm64-v8a)..."
-rustc --crate-type cdylib -C opt-level=3 -C target-cpu=generic -C target-feature=+neon -C lto=thin -C panic=abort \
+rustc --crate-type cdylib -C opt-level=3 -C target-cpu=generic -C target-feature=+neon -C lto=fat -C codegen-units=1 -C strip=symbols -C panic=abort \
     -o build/lib/arm64-v8a/libfoldmotion_rs.so rust/lib.rs
 
 echo "[2/5] Compiling Java sources..."

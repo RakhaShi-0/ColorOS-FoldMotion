@@ -30,7 +30,9 @@ If a ROM build doesn't support `SurfaceControl.Transaction.setWarpEffect` or `Su
 1. **Rust Frame Engine (`libfoldmotion_rs.so`):** Calculates the 4x4 perspective tilt matrix, 12-point warp mesh, edge-distance gain, and synced crop height in one JNI call (`FoldMath.nativeComputeFrame`).
 2. **SurfaceFlinger Tilt & Warp:** Hooks `SurfaceTransaction$SurfaceProperties.setMatrix` to apply `setMatrix4x4` and `setWarpEffect` directly on app surfaces.
 3. **Icon-Synced Crop & Corners:** Hooks `IconLayerUpdater.updateIconLayer`, `FloatingIconView.update`, `setCornerRadius`, `setWindowCrop`, and `setAlpha` so the opening/closing window matches the icon shape instead of showing hard rectangular edges.
-4. **Guards:** Skips suction warp on non-square widget buffers, ignores Recents card launches (`composeRecentsLaunchAnimator`), and hands off cleanly to Floating/Mini Window animations.
+4. **Zero-Latency Launch Pipeline (`LaunchLatencyBooster`):** Renders live warm `TaskSnapshot` (`HardwareBuffer` zero-copy `setBuffer` + scaled CPU fallback) into ColorOS PreStart3 when `preStartResult(false)` arrives for running warm apps (no 950ms cold-hold), restores async `ACTION_DOWN` `OplusActivityManager.startProcess` pre-wake, lowers click/PreStart debounce from `200ms` → `55ms`, enables `CustomRectFSpringAnim.setDoFirstFrameOnCurrentThread(true)` on open launches, and elevates `com.android.launcher` main UI thread priority (`nice = -8`).
+5. **Launcher Overhead Trimming (`OplusLauncherPerfHooks`):** Eliminates verified ColorOS telemetry, click-path statistics (`LauncherLayoutStatisticsManager`, `FolderStatisticsManager`, `OplusTracker`), disk log spam, and UI-thread stack-walking overhead without altering blur or user-facing features.
+6. **Guards:** Skips suction warp on non-square widget buffers and fixed-rotation / cross-orientation landscape targets, ignores Recents card launches (`composeRecentsLaunchAnimator`), and hands off cleanly to Floating/Mini Window animations.
 
 ## Settings (in the FoldMotion app)
 
@@ -39,7 +41,7 @@ If a ROM build doesn't support `SurfaceControl.Transaction.setWarpEffect` or `Su
 - **Clean Funnel Pinch** - stronger inward pinch on the lower corners to avoid outward horns.
 - **Icon-Synced Morphing** - syncs window crop, corner radius, and icon alpha with the launcher icon.
 - **Suppress Hot Parallel Corners** - clamps leftover corner radius right before full-screen settle.
-- **Instant Cold Launch** - starts cold app openings immediately from the launcher thumbnail layer without waiting for first-frame inflation, keeping FoldMotion tilt/warp attached until app draw.
+- **Instant Cold Launch** - starts cold app openings immediately from the launcher thumbnail layer and accelerates warm app launches via `TaskSnapshot` PreStart3, touch-down process pre-wake, and zero-VSync first-frame rendering.
 - **Suction Warp** (`0–350%`) - how strongly the window sucks toward the icon.
 - **3D Tilt Strength** (`0–200%`) - perspective tilt intensity based on icon position.
 - **Uncurl Completion** (`80–98%`) - when the open warp finishes flattening out.
