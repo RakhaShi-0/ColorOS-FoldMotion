@@ -2363,6 +2363,10 @@ pub extern "C" fn Java_me_rk_foldmotion_FoldMath_nativeComputeAndApplyDirect(
                     res |= RES_TILTED;
                     applied_any = true;
                 }
+            } else if want_m16 != 0 {
+                if let Some(fm) = api.gui_set_m4x4 {
+                    let _ = fm(tx, sp, &IDENTITY_16);
+                }
             }
             if did_warp {
                 if let Some(fw) = api.gui_set_warp {
@@ -2379,7 +2383,6 @@ pub extern "C" fn Java_me_rk_foldmotion_FoldMath_nativeComputeAndApplyDirect(
                 if let Some(fw) = api.gui_set_warp {
                     let w = WarpEffect::default();
                     let _ = fw(tx, sp, &w);
-                    applied_any = true;
                 }
             }
             if win_alpha >= 0.0 && win_alpha <= 1.0 {

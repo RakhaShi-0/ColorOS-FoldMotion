@@ -1522,8 +1522,9 @@ public class FoldHook implements IXposedHookLoadPackage {
                                         && (nowNs - sWidgetCloseSetNs) < 2_500_000_000L;
                                 boolean nonSquareBuf = iw > 0 && ih > 0
                                         && Math.abs(iw - ih) > Math.max(8, Math.min(iw, ih) / 8);
+                                int widgetBufMin = Math.round(Math.min(sw, sh) * 0.28f);
                                 int widgetBufMax = Math.round(Math.min(sw, sh) * 0.72f);
-                                boolean squareWidgetBuf = iw > 180 && ih > 180
+                                boolean squareWidgetBuf = iw > widgetBufMin && ih > widgetBufMin
                                         && Math.min(iw, ih) < widgetBufMax
                                         && (isOpen ? (iconStartSpan > 0.25f) : (normSpan > 0.22f));
                                 if (recentOpenW || recentCloseW || isActiveWidgetSession(isOpen, nowNs)
@@ -1563,8 +1564,9 @@ public class FoldHook implements IXposedHookLoadPackage {
                                     && (nowNs - sWidgetCloseSetNs) < 2_500_000_000L;
                             boolean nonSquareBuf = iw > 0 && ih > 0
                                     && Math.abs(iw - ih) > Math.max(8, Math.min(iw, ih) / 8);
+                            int widgetBufMin = Math.round(Math.min(sw, sh) * 0.28f);
                             int widgetBufMax = Math.round(Math.min(sw, sh) * 0.72f);
-                            boolean squareWidgetBuf = iw > 180 && ih > 180
+                            boolean squareWidgetBuf = iw > widgetBufMin && ih > widgetBufMin
                                     && Math.min(iw, ih) < widgetBufMax
                                     && (isOpen ? (sIconStartSpan > 0.25f) : (normSpan > 0.22f));
                             if (recentOpenW || recentCloseW || isActiveWidgetSession(isOpen, nowNs)
