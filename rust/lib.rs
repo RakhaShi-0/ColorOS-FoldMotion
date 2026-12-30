@@ -181,6 +181,18 @@ static IDENTITY_WARP_24: [f32; 24] = [
     -1.0, -1.0 / 3.0, -1.0, 1.0 / 3.0,
 ];
 
+#[inline]
+fn warp_is_nontrivial(warp24: &[f32; 24]) -> bool {
+    let mut i = 0usize;
+    while i < 24 {
+        if (warp24[i] - IDENTITY_WARP_24[i]).abs() >= 0.004 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 #[inline(always)]
 fn compute_warp_tilt_inner(
     p: f32,
@@ -2289,8 +2301,9 @@ pub extern "C" fn Java_me_rk_foldmotion_FoldMath_nativeComputeAndApplyDirect(
 
     let mut res = 0i32;
     let mut m16 = IDENTITY_16;
+    let tilt_nontrivial = want_m16 != 0 && (out26[0].abs() >= 0.05 || out26[1].abs() >= 0.05);
     let mut did_m16 = false;
-    if want_m16 != 0 {
+    if tilt_nontrivial {
         build_local_row_major_tilt_4x4(
             piv_x,
             piv_y,
@@ -2329,10 +2342,15 @@ pub extern "C" fn Java_me_rk_foldmotion_FoldMath_nativeComputeAndApplyDirect(
         did_m16 = true;
     }
 
-    let mut warp24 = [0.0f32; 24];
-    let did_warp = want_warp != 0;
-    if did_warp {
-        warp24.copy_from_slice(&out26[2..26]);
+    let mut warp24 = IDENTITY_WARP_24;
+    let mut did_warp = false;
+    if want_warp != 0 {
+        let mut candidate = [0.0f32; 24];
+        candidate.copy_from_slice(&out26[2..26]);
+        if warp_is_nontrivial(&candidate) {
+            warp24 = candidate;
+            did_warp = true;
+        }
     }
 
     let tx = tx_ptr as usize as *mut c_void;
@@ -2355,6 +2373,12 @@ pub extern "C" fn Java_me_rk_foldmotion_FoldMath_nativeComputeAndApplyDirect(
                     };
                     let _ = fw(tx, sp, &w);
                     res |= RES_WARPED;
+                    applied_any = true;
+                }
+            } else if want_warp != 0 {
+                if let Some(fw) = api.gui_set_warp {
+                    let w = WarpEffect::default();
+                    let _ = fw(tx, sp, &w);
                     applied_any = true;
                 }
             }
@@ -2782,6 +2806,16 @@ mod tests {
         let m = slab.query_icon_sync(0x4001, 405.0, 805.0, 0.35, false, now + 16_000_000);
         assert!(m.growing_open);
         assert_eq!(m.win_fade_start_ns, 555);
+    }
+
+    #[test]
+    fn test_warp_is_nontrivial_threshold() {
+        let mut w = IDENTITY_WARP_24;
+        assert!(!warp_is_nontrivial(&w));
+        w[0] += 0.002;
+        assert!(!warp_is_nontrivial(&w));
+        w[0] = IDENTITY_WARP_24[0] + 0.01;
+        assert!(warp_is_nontrivial(&w));
     }
 }
 
