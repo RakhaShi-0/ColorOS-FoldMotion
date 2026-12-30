@@ -551,6 +551,7 @@ public class FoldHook implements IXposedHookLoadPackage {
     private static volatile Method mIsPreStartFromDown = null;
     private static volatile Field fForceReleaseRunnable = null;
     private static volatile Handler sOplusMainHandler = null;
+    private static volatile Method mHandlerRemoveCallbacks = null;
     private static volatile Method mHelperGetLauncher = null;
     private static volatile Field fCallbackHelperRef = null;
     private static volatile Field fCallbackPkg = null;
@@ -921,7 +922,7 @@ public class FoldHook implements IXposedHookLoadPackage {
         float lastOpenSx = 0f;
     }
 
-    private static final SurfStateRing<SurfState> sSurfaceRing = new SurfStateRing<SurfState>(32);
+    private static final SurfStateRing<SurfState> sSurfaceRing = new SurfStateRing<SurfState>(64);
     private static final WeakHashMap<SurfaceControl, SurfState> sSurfaceState =
             new WeakHashMap<SurfaceControl, SurfState>();
 
@@ -5133,7 +5134,12 @@ public class FoldHook implements IXposedHookLoadPackage {
             try {
                 Handler h = (sOplusMainHandler instanceof Handler) ? (Handler) sOplusMainHandler : getMainHandler();
                 if (h != null) {
-                    Handler.class.getMethod("removeCallbacks", Runnable.class).invoke(h, r);
+                    Method rm = mHandlerRemoveCallbacks;
+                    if (rm == null) {
+                        rm = Handler.class.getMethod("removeCallbacks", Runnable.class);
+                        mHandlerRemoveCallbacks = rm;
+                    }
+                    rm.invoke(h, r);
                 }
             } catch (Throwable ignored) {}
         }
@@ -5184,29 +5190,51 @@ public class FoldHook implements IXposedHookLoadPackage {
                 } catch (Throwable ignored) {}
             }
             if (!cleanList.isEmpty()) {
-                SurfaceControl.Transaction tx = null;
-                try {
-                    tx = new SurfaceControl.Transaction();
-                    for (int i = 0; i < cleanList.size(); i++) {
-                        SurfaceControl sc = cleanList.get(i);
-                        if (sc == null || !sc.isValid()) continue;
-                        clearColdThumbSurfState(sc);
-                        if (sWarpSupported && mSetWarpEffect != null) {
-                            try { mSetWarpEffect.invoke(tx, sc, false, IDENTITY_WARP_24); } catch (Throwable ignored) {}
-                        }
-                        if (sMatrix4x4Supported && mTxSetMatrix4x4 != null) {
-                            try { mTxSetMatrix4x4.invoke(tx, sc, IDENTITY_16); } catch (Throwable ignored) {}
-                        }
-                        tx.hide(sc);
-                        if (sc != curThumb) {
-                            tx.remove(sc);
-                        }
+                boolean hasNativePool = FoldMath.isLoaded()
+                        && (FoldMath.getDirectGuiCaps() & FoldMath.CAP_TX_POOL) != 0;
+                java.util.ArrayList<SurfaceControl> javaFallback = null;
+                for (int i = 0; i < cleanList.size(); i++) {
+                    SurfaceControl sc = cleanList.get(i);
+                    if (sc == null || !sc.isValid()) continue;
+                    clearColdThumbSurfState(sc);
+                    long ptr = hasNativePool ? extractScPtr(sc) : 0L;
+                    if (ptr != 0L && sc != curThumb
+                            && FoldMath.nativeCommitResetSurface(ptr, 1, 1) > 0
+                            && FoldMath.nativeCommitThumbAlpha(ptr, 0f, 1) > 0) {
+                        continue;
                     }
-                    tx.apply();
-                } catch (Throwable ignored) {
-                } finally {
-                    if (tx != null) {
-                        try { tx.close(); } catch (Throwable ignored) {}
+                    if (javaFallback == null) {
+                        javaFallback = new java.util.ArrayList<SurfaceControl>();
+                    }
+                    javaFallback.add(sc);
+                }
+                if (javaFallback != null && !javaFallback.isEmpty()) {
+                    SurfaceControl.Transaction tx = null;
+                    try {
+                        tx = new SurfaceControl.Transaction();
+                        for (int i = 0; i < javaFallback.size(); i++) {
+                            SurfaceControl sc = javaFallback.get(i);
+                            if (sc == null || !sc.isValid()) continue;
+                            long ptr = hasNativePool ? extractScPtr(sc) : 0L;
+                            if (ptr == 0L || FoldMath.nativeCommitResetSurface(ptr, 1, 1) <= 0) {
+                                if (sWarpSupported && mSetWarpEffect != null) {
+                                    try { mSetWarpEffect.invoke(tx, sc, false, IDENTITY_WARP_24); } catch (Throwable ignored) {}
+                                }
+                                if (sMatrix4x4Supported && mTxSetMatrix4x4 != null) {
+                                    try { mTxSetMatrix4x4.invoke(tx, sc, IDENTITY_16); } catch (Throwable ignored) {}
+                                }
+                            }
+                            tx.hide(sc);
+                            if (sc != curThumb) {
+                                tx.remove(sc);
+                            }
+                        }
+                        tx.apply();
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (tx != null) {
+                            try { tx.close(); } catch (Throwable ignored) {}
+                        }
                     }
                 }
             }

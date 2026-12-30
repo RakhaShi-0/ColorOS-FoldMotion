@@ -121,7 +121,7 @@ final class SurfStateRing<T> {
     }
 
     static final class Qtm9Ring {
-        private static final int CAP = 8;
+        private static final int CAP = 16;
         @SuppressWarnings("unchecked")
         private final WeakReference<Object>[] mRefs = (WeakReference<Object>[]) new WeakReference[CAP];
         private final long[] mTouchSeq = new long[CAP];

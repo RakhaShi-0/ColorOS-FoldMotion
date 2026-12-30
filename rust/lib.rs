@@ -1681,6 +1681,30 @@ pub fn commit_thumb_alpha(thumb_ptr: i64, alpha: f32, hide_and_detach: bool) -> 
     })
 }
 
+pub fn commit_reparent(sc_ptr: i64, parent_ptr: i64) -> i32 {
+    if sc_ptr == 0 {
+        return 0;
+    }
+    with_pooled_tx(|api, tx| unsafe {
+        let (Some(acq), Some(rel), Some(f_rep)) =
+            (api.sc_acquire, api.sc_release, api.gui_reparent) else { return; };
+        let sc_raw = sc_ptr as usize as *mut c_void;
+        acq(sc_raw);
+        let sc_sp = &sc_raw as *const *mut c_void;
+        if parent_ptr != 0 {
+            let parent_raw = parent_ptr as usize as *mut c_void;
+            acq(parent_raw);
+            let parent_sp = &parent_raw as *const *mut c_void;
+            let _ = f_rep(tx, sc_sp, parent_sp);
+            rel(parent_raw);
+        } else {
+            let null_parent: *mut c_void = std::ptr::null_mut();
+            let _ = f_rep(tx, sc_sp, &null_parent as *const *mut c_void);
+        }
+        rel(sc_raw);
+    })
+}
+
 pub const PILL_FLAG_MATRIX: i32 = 1 << 0;
 pub const PILL_FLAG_POS: i32 = 1 << 1;
 pub const PILL_FLAG_RESET_WARP: i32 = 1 << 2;
@@ -1775,10 +1799,10 @@ pub fn commit_pill_tx(
 }
 
 // ============================================================================
-// 64-Slot SurfaceFxSlab & 32-Slot SpringClockSlab
+// 96-Slot SurfaceFxSlab & 64-Slot SpringClockSlab
 // ============================================================================
 
-const FX_SLOTS: usize = 64;
+const FX_SLOTS: usize = 96;
 const STALE_PTR_TIMEOUT_NS: u64 = 2_000_000_000;
 const WIN_MATCH_MAX_AGE_NS: u64 = 250_000_000;
 
@@ -2095,7 +2119,7 @@ fn monotonic_now_ns() -> u64 {
 
 static SURFACE_FX_SLAB: Mutex<SurfaceFxSlab> = Mutex::new(SurfaceFxSlab::new());
 
-const CLOCK_SLOTS: usize = 32;
+const CLOCK_SLOTS: usize = 64;
 
 #[derive(Copy, Clone)]
 struct ClockSlot {
@@ -2588,6 +2612,16 @@ pub extern "C" fn Java_me_rk_foldmotion_FoldMath_nativeCommitThumbAlpha(
 }
 
 #[no_mangle]
+pub extern "C" fn Java_me_rk_foldmotion_FoldMath_nativeCommitReparent(
+    _env: *mut c_void,
+    _cls: *mut c_void,
+    sc_ptr: i64,
+    parent_ptr: i64,
+) -> i32 {
+    commit_reparent(sc_ptr, parent_ptr)
+}
+
+#[no_mangle]
 pub extern "C" fn Java_me_rk_foldmotion_FoldMath_nativeCommitPillTx(
     _env: *mut c_void,
     _cls: *mut c_void,
@@ -2627,21 +2661,21 @@ mod tests {
     }
 
     #[test]
-    fn test_surface_fx_slab_64_slots_and_lru() {
+    fn test_surface_fx_slab_96_slots_and_lru() {
         let mut slab = SurfaceFxSlab::new();
-        for i in 1u64..=70 {
+        for i in 1u64..=100 {
             let mut m = [0.0f32; 16];
             m[0] = i as f32;
             let mut warp = [0.0f32; 24];
             warp[0] = -(i as f32);
             slab.record_fx(i * 0x100, i * 1_000_000, true, &m, true, &warp, KIND_WIN, 540.0, 1200.0, true);
         }
-        // First 6 evicted by LRU; 7..=70 preserved
+        // First 4 evicted by LRU; 5..=100 preserved (96 slots)
         let mut out42 = [0.0f32; 42];
         let now_ns = 100_000_000u64;
         assert_eq!(slab.read_fx_into(1 * 0x100, now_ns, &mut out42), 0);
-        assert_eq!(slab.read_fx_into(6 * 0x100, now_ns, &mut out42), 0);
-        for i in 7u64..=70 {
+        assert_eq!(slab.read_fx_into(4 * 0x100, now_ns, &mut out42), 0);
+        for i in 5u64..=100 {
             let flags = slab.read_fx_into(i * 0x100, now_ns, &mut out42);
             assert_eq!(flags, 3);
             assert_eq!(out42[0], 3.0);
@@ -2703,18 +2737,19 @@ mod tests {
     }
 
     #[test]
-    fn test_spring_clock_slab_32_slots() {
+    fn test_spring_clock_slab_64_slots() {
         let mut clocks = SpringClockSlab::new();
         assert_eq!(clocks.step(1, 0, 0.25), 0);
         assert_eq!(clocks.step(1, 1000, 1.0), 1000);
-        // 0.25x scaling across 40 concurrent animators with 1ms minimum step
-        for id in 10..50 {
+        // 0.25x scaling across 64 concurrent animators without LRU eviction
+        for id in 10..74 {
             assert_eq!(clocks.step(id, 1000, 0.25), 1000);
             assert_eq!(clocks.step(id, 1002, 0.25), 1001); // max(1, floor(0.5)) = 1ms
-            assert_eq!(clocks.step(id, 1012, 0.25), 1003); // 10*0.25 = 2.5 -> 2ms
         }
+        // Re-stepping earliest id (10) continues from 1001 rather than resetting to 1012
+        assert_eq!(clocks.step(10, 1010, 0.25), 1003);
         // >= 2500ms idle gap resets virtual clock to real_ms even on reused hash id
-        assert_eq!(clocks.step(49, 4000, 0.25), 4000);
+        assert_eq!(clocks.step(73, 4000, 0.25), 4000);
     }
 
     #[test]
@@ -2730,6 +2765,7 @@ mod tests {
         assert_eq!(commit_thumb_handoff(0, 0x2000, 1080, 2408), 0);
         assert_eq!(commit_thumb_alpha(0, 0.5, false), 0);
         assert_eq!(commit_reset_surface(0, true, true), 0);
+        assert_eq!(commit_reparent(0, 0x2000), 0);
         assert_eq!(commit_pill_tx(0, 0x1000, 1, 0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0), 0);
         assert_eq!(commit_pill_tx(0x1000, 0, 1, 0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0), 0);
     }

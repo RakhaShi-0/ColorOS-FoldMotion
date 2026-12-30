@@ -4,6 +4,7 @@ import android.content.ComponentName;
 import android.os.SystemClock;
 import android.view.SurfaceControl;
 import android.view.View;
+import android.view.ViewGroup;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
@@ -25,15 +26,16 @@ import de.robv.android.xposed.XposedBridge;
  * 1) Ref-counted LAYER_TYPE_HARDWARE for OplusWorkspace & OplusDragLayer (with 1500ms watchdog)
  * 2) Direct SurfaceControl.Transaction.apply() in OplusDepthController.syncSurfaceTransaction
  * 3) Coalesced off-thread WallpaperManager.setWallpaperZoomOut in OplusDepthController.setZoomOut
- * 4) Skip IconSurfaceProvider.clearSurfaceWhenHidden lockHardwareCanvas EGL swap + 6-slot holder pool
- * 5) 4-slot MultiOpenGate backing RemoteToRecentsTransitionHelper & MultiOpenPreStartHelper
+ * 4) Skip IconSurfaceProvider.clearSurfaceWhenHidden EGL swap + 16-slot holder pool + live holder protection
+ * 5) 16-slot MultiOpenGate backing RemoteToRecentsTransitionHelper & MultiOpenPreStartHelper
+ * 6) Suppress OplusDragLayer relayout/invalidate during invisible BlockableListenerView attach/detach
  */
 public final class ParallelLaunchUnlocker {
 
     private static final String TAG = "FoldMotion.Parallel";
 
-    public static final int ICON_POOL_CAPACITY = 6;
-    public static final int MULTI_OPEN_MAX_CONCURRENT = 4;
+    public static final int ICON_POOL_CAPACITY = 16;
+    public static final int MULTI_OPEN_MAX_CONCURRENT = 16;
 
     private static volatile boolean sInstalled = false;
 
@@ -230,6 +232,72 @@ public final class ParallelLaunchUnlocker {
         }
     }
 
+    public static final class DisplacedHolderTable {
+        public static final class Entry {
+            public final Object sc;
+            public final Object holder;
+            public final int width;
+            public final int height;
+            public final long displacedMs;
+
+            Entry(Object sc, Object holder, int width, int height, long displacedMs) {
+                this.sc = sc;
+                this.holder = holder;
+                this.width = width;
+                this.height = height;
+                this.displacedMs = displacedMs;
+            }
+        }
+
+        private final Entry[] mEntries;
+        private int mCount = 0;
+
+        public DisplacedHolderTable(int capacity) {
+            this.mEntries = new Entry[Math.max(1, capacity)];
+        }
+
+        public synchronized void put(Object sc, Object holder, int width, int height, long nowMs) {
+            if (sc == null || holder == null) return;
+            for (int i = 0; i < mCount; i++) {
+                if (mEntries[i].sc == sc) {
+                    mEntries[i] = new Entry(sc, holder, width, height, nowMs);
+                    return;
+                }
+            }
+            if (mCount >= mEntries.length) {
+                int oldestIdx = 0;
+                long minMs = mEntries[0].displacedMs;
+                for (int i = 1; i < mCount; i++) {
+                    if (mEntries[i].displacedMs < minMs) {
+                        minMs = mEntries[i].displacedMs;
+                        oldestIdx = i;
+                    }
+                }
+                mEntries[oldestIdx] = new Entry(sc, holder, width, height, nowMs);
+            } else {
+                mEntries[mCount++] = new Entry(sc, holder, width, height, nowMs);
+            }
+        }
+
+        public synchronized Entry take(Object sc) {
+            if (sc == null) return null;
+            for (int i = 0; i < mCount; i++) {
+                if (mEntries[i].sc == sc) {
+                    Entry found = mEntries[i];
+                    int last = --mCount;
+                    mEntries[i] = mEntries[last];
+                    mEntries[last] = null;
+                    return found;
+                }
+            }
+            return null;
+        }
+
+        public synchronized int size() {
+            return mCount;
+        }
+    }
+
     public static final class MultiOpenGate {
         public static final long STALE_TIMEOUT_MS = 1200L;
 
@@ -391,11 +459,13 @@ public final class ParallelLaunchUnlocker {
     private static final ThreadLocal<Boolean> TL_EVICTING_ICON = new ThreadLocal<Boolean>() {
         @Override protected Boolean initialValue() { return Boolean.FALSE; }
     };
+    private static final ThreadLocal<View> TL_SUPPRESS_DRAGLAYER = new ThreadLocal<View>();
 
     private static volatile Class<?> cOplusWorkspace = null;
     private static volatile Class<?> cOplusDragLayer = null;
     private static volatile Class<?> cCellLayout = null;
     private static volatile Class<?> cAllAppsView = null;
+    private static volatile Class<?> cBlockableListenerView = null;
 
     // Reflection caches for OplusDepthController
     private static volatile Field fDepthSurface = null;
@@ -426,12 +496,14 @@ public final class ParallelLaunchUnlocker {
     private static volatile Field fScNativeObj = null;
     private static volatile Method mHolderGetSc = null;
     private static volatile Method mHolderIsUsed = null;
+    private static volatile Method mHolderSetUsed = null;
     private static volatile Method mScGetWidth = null;
     private static volatile Method mScGetHeight = null;
     private static volatile Method mIspReleaseSc = null;
     private static volatile Method mTxReparent = null;
     private static volatile WeakReference<Object> sIspInstanceRef = null;
     private static volatile IconSurfacePool sIconPool = null;
+    private static volatile DisplacedHolderTable sDisplacedHolders = null;
 
     // Reflection caches for MultiOpenGate
     private static volatile Field fRtrMultiOpenId = null;
@@ -470,12 +542,75 @@ public final class ParallelLaunchUnlocker {
         boolean[] depthRes = installDepthHooks(cl);
         boolean iconPoolOk = installIconPoolHooks(cl);
         boolean multiOpenOk = installMultiOpenHooks(cl);
+        boolean listenerSuppressOk = installDragLayerListenerSuppression(cl);
 
         XposedBridge.log(TAG + ": ParallelLaunchUnlocker active (layerRefCount=" + layerOk
                 + ", depthTx=" + depthRes[0]
                 + ", zoomAsync=" + depthRes[1]
                 + ", iconPool=" + (iconPoolOk ? ICON_POOL_CAPACITY : 0)
-                + ", multiOpen=" + (multiOpenOk ? MULTI_OPEN_MAX_CONCURRENT : 0) + ")");
+                + ", multiOpen=" + (multiOpenOk ? MULTI_OPEN_MAX_CONCURRENT : 0)
+                + ", listenerSuppress=" + listenerSuppressOk + ")");
+    }
+
+    private static boolean installDragLayerListenerSuppression(ClassLoader cl) {
+        try {
+            if (cOplusDragLayer == null) {
+                cOplusDragLayer = Class.forName("com.android.launcher3.OplusDragLayer", false, cl);
+            }
+            cBlockableListenerView = Class.forName(
+                    "com.android.launcher3.views.BlockableListenerView", false, cl);
+            XC_MethodHook viewOpHook = new XC_MethodHook() {
+                private final ThreadLocal<long[]> mState = new ThreadLocal<long[]>() {
+                    @Override protected long[] initialValue() { return new long[2]; }
+                };
+
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    long[] st = mState.get();
+                    st[0] = (st[0] << 1);
+                    if (!FoldConfig.sEnabled) return;
+                    Object self = param.thisObject;
+                    if (self == null || self.getClass() != cOplusDragLayer) return;
+                    if (param.args == null || param.args.length < 1 || param.args[0] == null) return;
+                    if (param.args[0].getClass() != cBlockableListenerView) return;
+                    st[0] |= 1L;
+                    if (st[1]++ == 0L) {
+                        TL_SUPPRESS_DRAGLAYER.set((View) self);
+                    }
+                }
+
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    long[] st = mState.get();
+                    if ((st[0] & 1L) != 0L) {
+                        if (--st[1] <= 0L) {
+                            st[1] = 0L;
+                            TL_SUPPRESS_DRAGLAYER.set(null);
+                        }
+                    }
+                    st[0] >>>= 1;
+                }
+            };
+            XposedBridge.hookAllMethods(ViewGroup.class, "addView", viewOpHook);
+            XposedBridge.hookAllMethods(ViewGroup.class, "removeView", viewOpHook);
+
+            XC_MethodHook skipRelayoutHook = new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (!FoldConfig.sEnabled) return;
+                    Object self = param.thisObject;
+                    if (self != null && TL_SUPPRESS_DRAGLAYER.get() == self) {
+                        param.setResult(null);
+                    }
+                }
+            };
+            XposedBridge.hookAllMethods(View.class, "requestLayout", skipRelayoutHook);
+            XposedBridge.hookAllMethods(View.class, "invalidate", skipRelayoutHook);
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": [WARN] listenerSuppress hook skip: " + t.getMessage());
+            return false;
+        }
     }
 
     private static volatile Method sViewGetLayerType = null;
@@ -605,7 +740,9 @@ public final class ParallelLaunchUnlocker {
                         try {
                             Object scObj = fDepthSurface.get(param.thisObject);
                             if (scObj instanceof SurfaceControl && ((SurfaceControl) scObj).isValid()) {
-                                ((SurfaceControl.Transaction) txObj).apply();
+                                SurfaceControl.Transaction tx = (SurfaceControl.Transaction) txObj;
+                                tx.apply();
+                                tx.close();
                                 param.setResult(null);
                             }
                         } catch (Throwable ignored) {}
@@ -763,6 +900,7 @@ public final class ParallelLaunchUnlocker {
             fIspTemp = findField(ispCls, "tempSurfaceControlHolder");
             mHolderGetSc = holderCls.getMethod("getSc");
             mHolderIsUsed = holderCls.getMethod("isUsed");
+            try { mHolderSetUsed = holderCls.getMethod("setUsed", boolean.class); } catch (Throwable ignored) {}
             mIspReleaseSc = ispCls.getMethod("releaseSurfaceControl", SurfaceControl.class);
             fScNativeObj = findField(SurfaceControl.class, "mNativeObject");
             try { mScGetWidth = SurfaceControl.class.getMethod("getWidth"); } catch (Throwable ignored) {}
@@ -778,6 +916,7 @@ public final class ParallelLaunchUnlocker {
                     releaseHolderSafely(holder);
                 }
             });
+            sDisplacedHolders = new DisplacedHolderTable(ICON_POOL_CAPACITY);
 
             if (fIspAlpha != null && fIspBeta != null && mScGetWidth != null && mScGetHeight != null) {
                 XposedBridge.hookAllMethods(ispCls, "getSurfaceControlHolder", new XC_MethodHook() {
@@ -796,24 +935,27 @@ public final class ParallelLaunchUnlocker {
                             Object curHolder = targetField.get(param.thisObject);
                             if (curHolder != null) {
                                 SurfaceControl curSc = (SurfaceControl) mHolderGetSc.invoke(curHolder);
-                                int curW = (curSc != null && isScValidAndLive(curSc))
-                                        ? ((Integer) mScGetWidth.invoke(curSc)).intValue() : -1;
-                                int curH = (curSc != null && isScValidAndLive(curSc))
-                                        ? ((Integer) mScGetHeight.invoke(curSc)).intValue() : -1;
                                 if (curSc == null || !isScValidAndLive(curSc)) {
                                     targetField.set(param.thisObject, null);
-                                    curHolder = null;
-                                } else if (curW == reqW && curH == reqH) {
-                                    // Exact dimension match already in slot: let original reuse cleanly
-                                    return;
                                 } else {
-                                    // Preserve existing holder in 6-slot pool instead of synchronous SurfaceControl destroy
+                                    int curW = ((Integer) mScGetWidth.invoke(curSc)).intValue();
+                                    int curH = ((Integer) mScGetHeight.invoke(curSc)).intValue();
                                     boolean curUsed = Boolean.TRUE.equals(mHolderIsUsed.invoke(curHolder));
-                                    if (curUsed) {
-                                        return;
+                                    if (!curUsed) {
+                                        if (curW == reqW && curH == reqH) {
+                                            // Idle exact dimension match already in slot: reuse cleanly
+                                            return;
+                                        }
+                                        sIconPool.release(curHolder, curW, curH, SystemClock.uptimeMillis());
+                                        targetField.set(param.thisObject, null);
+                                    } else {
+                                        // Live animating holder: shield from >4-app overwrite until hideSurfaceControl
+                                        if (sDisplacedHolders != null) {
+                                            sDisplacedHolders.put(
+                                                    curSc, curHolder, curW, curH, SystemClock.uptimeMillis());
+                                        }
+                                        targetField.set(param.thisObject, null);
                                     }
-                                    sIconPool.release(curHolder, curW, curH, SystemClock.uptimeMillis());
-                                    targetField.set(param.thisObject, null);
                                 }
                             }
 
@@ -833,11 +975,22 @@ public final class ParallelLaunchUnlocker {
                             return;
                         }
                         sIspInstanceRef = new WeakReference<Object>(param.thisObject);
+                        SurfaceControl hiddenSc = (SurfaceControl) param.args[0];
                         try {
+                            if (sDisplacedHolders != null) {
+                                DisplacedHolderTable.Entry displaced = sDisplacedHolders.take(hiddenSc);
+                                if (displaced != null && isScValidAndLive(hiddenSc)) {
+                                    if (mHolderSetUsed != null) {
+                                        try { mHolderSetUsed.invoke(displaced.holder, Boolean.FALSE); } catch (Throwable ignored) {}
+                                    }
+                                    sIconPool.release(
+                                            displaced.holder, displaced.width, displaced.height,
+                                            SystemClock.uptimeMillis());
+                                }
+                            }
                             Object tempHolder = fIspTemp.get(param.thisObject);
                             if (tempHolder == null) return;
                             SurfaceControl tempSc = (SurfaceControl) mHolderGetSc.invoke(tempHolder);
-                            SurfaceControl hiddenSc = (SurfaceControl) param.args[0];
                             if (tempSc != null && tempSc == hiddenSc && isScValidAndLive(tempSc)) {
                                 int tw = ((Integer) mScGetWidth.invoke(tempSc)).intValue();
                                 int th = ((Integer) mScGetHeight.invoke(tempSc)).intValue();
@@ -1114,14 +1267,23 @@ public final class ParallelLaunchUnlocker {
             if (holder == null) return null;
             try {
                 SurfaceControl sc = (SurfaceControl) mHolderGetSc.invoke(holder);
-                if (isScValidAndLive(sc)) {
-                    if (parent != null && isScValidAndLive(parent) && mTxReparent != null) {
-                        SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
-                        try {
-                            mTxReparent.invoke(tx, sc, parent);
-                            tx.apply();
-                        } finally {
-                            tx.close();
+                long scPtr = getScPtr(sc);
+                if (sc != null && sc.isValid() && (fScNativeObj == null || scPtr != 0L)) {
+                    if (parent != null && isScValidAndLive(parent)) {
+                        long parentPtr = getScPtr(parent);
+                        int reqCaps = FoldMath.CAP_TX_POOL | FoldMath.CAP_REPARENT;
+                        boolean reparented = (scPtr != 0L && parentPtr != 0L
+                                && FoldMath.isLoaded()
+                                && (FoldMath.getDirectGuiCaps() & reqCaps) == reqCaps
+                                && FoldMath.nativeCommitReparent(scPtr, parentPtr) > 0);
+                        if (!reparented && mTxReparent != null) {
+                            SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
+                            try {
+                                mTxReparent.invoke(tx, sc, parent);
+                                tx.apply();
+                            } finally {
+                                tx.close();
+                            }
                         }
                     }
                     return holder;
@@ -1131,12 +1293,19 @@ public final class ParallelLaunchUnlocker {
         return null;
     }
 
+    private static long getScPtr(SurfaceControl sc) {
+        if (sc == null || !sc.isValid() || fScNativeObj == null) return 0L;
+        try {
+            return fScNativeObj.getLong(sc);
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
     private static boolean isScValidAndLive(SurfaceControl sc) {
         if (sc == null || !sc.isValid()) return false;
         if (fScNativeObj != null) {
-            try {
-                return fScNativeObj.getLong(sc) != 0L;
-            } catch (Throwable ignored) {}
+            return getScPtr(sc) != 0L;
         }
         return true;
     }

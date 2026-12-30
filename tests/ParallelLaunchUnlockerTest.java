@@ -181,11 +181,52 @@ public final class ParallelLaunchUnlockerTest {
                 "coalesced dispatch must deliver latest value 0.9f");
     }
 
+    private static void testMultiOpenAndIconPool16Slots() {
+        check(ParallelLaunchUnlocker.MULTI_OPEN_MAX_CONCURRENT == 16,
+                "MULTI_OPEN_MAX_CONCURRENT must be 16");
+        check(ParallelLaunchUnlocker.ICON_POOL_CAPACITY == 16,
+                "ICON_POOL_CAPACITY must be 16");
+
+        ParallelLaunchUnlocker.MultiOpenGate gate =
+                new ParallelLaunchUnlocker.MultiOpenGate(ParallelLaunchUnlocker.MULTI_OPEN_MAX_CONCURRENT);
+        for (int i = 1; i <= 16; i++) {
+            check(gate.tryEnter(100 + i, true, false, 1000L + i), "allow concurrent open " + i);
+        }
+        check(!gate.tryEnter(999, true, false, 1050L), "reject 17th concurrent open");
+
+        ParallelLaunchUnlocker.IconSurfacePool pool =
+                new ParallelLaunchUnlocker.IconSurfacePool(ParallelLaunchUnlocker.ICON_POOL_CAPACITY);
+        for (int i = 0; i < 16; i++) {
+            pool.release(new Object(), 180, 180, 100L + i);
+        }
+        check(pool.size() == 16, "pool holds all 16 concurrent icon holders");
+    }
+
+    private static void testDisplacedHolderTablePreservesLiveHolders() {
+        ParallelLaunchUnlocker.DisplacedHolderTable table =
+                new ParallelLaunchUnlocker.DisplacedHolderTable(16);
+        Object sc1 = new Object();
+        Object h1 = new Object();
+        Object sc2 = new Object();
+        Object h2 = new Object();
+        table.put(sc1, h1, 180, 180, 100L);
+        table.put(sc2, h2, 360, 180, 120L);
+        check(table.size() == 2, "two displaced live holders tracked");
+
+        ParallelLaunchUnlocker.DisplacedHolderTable.Entry e1 = table.take(sc1);
+        check(e1 != null && e1.holder == h1 && e1.width == 180 && e1.height == 180,
+                "take returns exact holder and dimensions for sc1");
+        check(table.take(sc1) == null, "second take on same sc returns null");
+        check(table.size() == 1, "one displaced holder remains");
+    }
+
     public static void main(String[] args) {
         testHardwareLayerRefCountOverlappingTransitions();
         testHardwareLayerRefCountWatchdogExpiry();
         testIconSurfacePool6SlotsReuseAndDimensionMatch();
         testMultiOpenGateAllowsUpTo4AndRejectsNullOrHidden();
+        testMultiOpenAndIconPool16Slots();
+        testDisplacedHolderTablePreservesLiveHolders();
         testZoomOutCoalescerDropsIntermediateValues();
         System.out.println("ParallelLaunchUnlockerTest: " + sPass + " passed, " + sFail + " failed");
         if (sFail > 0) {

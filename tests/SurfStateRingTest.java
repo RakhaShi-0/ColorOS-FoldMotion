@@ -72,15 +72,15 @@ public final class SurfStateRingTest {
         }));
     }
 
-    private static void testQtm9RingHolds8ConcurrentAnimators() {
+    private static void testQtm9RingHolds16ConcurrentAnimators() {
         SurfStateRing.Qtm9Ring qtm9 = new SurfStateRing.Qtm9Ring();
-        Object[] anims = new Object[4];
-        for (int i = 0; i < 4; i++) {
+        Object[] anims = new Object[16];
+        for (int i = 0; i < 16; i++) {
             anims[i] = new Object();
             assertEq("first seed returns false " + i, false, qtm9.containsOrAdd(anims[i]));
         }
         for (int round = 0; round < 100; round++) {
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < 16; i++) {
                 assertEq("round " + round + " anim " + i + " cached", true, qtm9.containsOrAdd(anims[i]));
             }
         }
@@ -138,7 +138,7 @@ public final class SurfStateRingTest {
         testRingHolds32ConcurrentSurfacesWithoutEviction();
         testRingRejectsStaleRecycledPointerWithDifferentObject();
         testRingRejectsZeroPointer();
-        testQtm9RingHolds8ConcurrentAnimators();
+        testQtm9RingHolds16ConcurrentAnimators();
         testSurfaceFxReaderContract();
         testSurfaceFxCommitterContract();
         System.out.println("SurfStateRingTest: " + passed + " passed, " + failed + " failed");

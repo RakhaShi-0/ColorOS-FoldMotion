@@ -178,6 +178,8 @@ public final class FoldMath {
     public static native int nativeCommitThumbAlpha(
             long thumbPtr, float alpha, int hideAndDetach);
 
+    public static native int nativeCommitReparent(long scPtr, long parentPtr);
+
     public static native int nativeCommitPillTx(
             long txPtr, long scPtr, int flags, int layerOrder,
             float m00, float m10, float m01, float m11,
