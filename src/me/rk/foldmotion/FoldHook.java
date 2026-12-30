@@ -510,9 +510,10 @@ public class FoldHook implements IXposedHookLoadPackage {
                 float sc = extractJsonFloat(cfg, "smooth_corner", -1f);
                 float sw = extractJsonFloat(cfg, "smooth_weight", 0.95f);
                 if (sc >= 0f) {
-                    float layoutSize = android.provider.Settings.System.getFloat(cr, "layout_icon_size", 60.0f);
-                    float denom = Math.max(40f, layoutSize);
-                    sSysIconCornerRatio = Math.max(0.0f, Math.min(0.50f, sc / denom));
+                    float layoutSize = android.provider.Settings.System.getFloat(cr, "layout_icon_size", -1f);
+                    if (layoutSize >= 40f) {
+                        sSysIconCornerRatio = Math.max(0.0f, Math.min(0.50f, sc / layoutSize));
+                    }
                 }
                 if (sw >= 0f && sw <= 1.2f) {
                     sSysIconCornerWeight = sw;
@@ -5696,7 +5697,8 @@ public class FoldHook implements IXposedHookLoadPackage {
                                 if (obj instanceof SurfaceControl) trackColdThumbSc((SurfaceControl) obj);
                             } catch (Throwable ignored) {}
                         }
-                        boolean isPhoneNativePreStart = "com.android.contacts".equals(sPreStartPkg)
+                        boolean isPhoneNativePreStart = ("com.android.contacts".equals(sPreStartPkg)
+                                || "com.google.android.dialer".equals(sPreStartPkg))
                                 && FoldConfig.sEnabled && FoldConfig.sInstantLaunch
                                 && !sPreStartIsWidget && !sColdPreStartActive
                                 && (SystemClock.uptimeMillis() - sPreStartCaptureMs) < 1200L;
