@@ -151,6 +151,14 @@ public final class LaunchLatencyBoosterTest {
         assertEq("unpacked landscape height", 1080, LaunchLatencyBooster.unpackScreenHeight(packedLand));
     }
 
+    private static void testRenderAndHwuiThreadTargetNice() {
+        assertEq("RenderThread target nice", -10, LaunchLatencyBooster.classifyThreadTargetNice("RenderThread"));
+        assertEq("hwuiTask0 target nice", -8, LaunchLatencyBooster.classifyThreadTargetNice("hwuiTask0"));
+        assertEq("hwuiTask1 target nice", -8, LaunchLatencyBooster.classifyThreadTargetNice("hwuiTask1"));
+        assertEq("launcher-loader untouched", 0, LaunchLatencyBooster.classifyThreadTargetNice("launcher-loader"));
+        assertEq("null thread comm untouched", 0, LaunchLatencyBooster.classifyThreadTargetNice(null));
+    }
+
     public static void main(String[] args) {
         testDebounceBlocksBounceAllowsRapidParallelTap();
         testPreWakeDedupeAndPkgGuard();
@@ -159,6 +167,7 @@ public final class LaunchLatencyBoosterTest {
         testSnapshotSecurityOrientationAndWindowingGuards();
         testPriorityGuardNeverDowngrades();
         testAtomicWarmCacheAndPackedScreenSize();
+        testRenderAndHwuiThreadTargetNice();
         System.out.println("LaunchLatencyBoosterTest: " + passed + " passed, " + failed + " failed");
         if (failed > 0) {
             System.exit(1);

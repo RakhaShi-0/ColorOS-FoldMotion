@@ -111,12 +111,36 @@ public final class SurfStateRingTest {
         System.getProperties().remove("oplus.surface_fx.reader");
     }
 
+    private static void testSurfaceFxCommitterContract() {
+        java.util.function.BiConsumer<long[], float[]> committer =
+                SurfStateRing.createSurfaceFxCommitter(new SurfStateRing.FxCommitDelegate() {
+                    @Override
+                    public int commit(
+                            long txPtr, long scPtr, int flags, int layerOrder,
+                            float m00, float m10, float m01, float m11,
+                            float posX, float posY, float alpha, float corner) {
+                        if (txPtr == 0L || scPtr == 0L) return 0;
+                        return flags & 0x3F;
+                    }
+                });
+        long[] args4 = new long[] { 0L, 0x2000L, 0x7FL, 0x7fffffffL };
+        float[] vals8 = new float[] { 1f, 0f, 0f, 1f, 10f, 20f, 0.8f, 0f };
+        committer.accept(args4, vals8);
+        assertEq("null txPtr writes 0 appliedFlags", 0L, args4[2]);
+
+        args4[0] = 0x1000L;
+        args4[2] = 0x7FL;
+        committer.accept(args4, vals8);
+        assertEq("valid tx+sc commits supported mask back to args4[2]", (long) 0x3F, args4[2]);
+    }
+
     public static void main(String[] args) {
         testRingHolds32ConcurrentSurfacesWithoutEviction();
         testRingRejectsStaleRecycledPointerWithDifferentObject();
         testRingRejectsZeroPointer();
         testQtm9RingHolds8ConcurrentAnimators();
         testSurfaceFxReaderContract();
+        testSurfaceFxCommitterContract();
         System.out.println("SurfStateRingTest: " + passed + " passed, " + failed + " failed");
         if (failed > 0) System.exit(1);
     }

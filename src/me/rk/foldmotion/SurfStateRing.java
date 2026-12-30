@@ -3,6 +3,7 @@ package me.rk.foldmotion;
 import java.lang.ref.WeakReference;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.BiConsumer;
 import java.util.function.ObjLongConsumer;
 
 /**
@@ -16,6 +17,13 @@ final class SurfStateRing<T> {
 
     interface FxReaderDelegate {
         int readFx(long scPtr, float[] out42);
+    }
+
+    interface FxCommitDelegate {
+        int commit(
+                long txPtr, long scPtr, int flags, int layerOrder,
+                float m00, float m10, float m01, float m11,
+                float posX, float posY, float alpha, float corner);
     }
 
     private static final class Entry<T> {
@@ -156,6 +164,24 @@ final class SurfStateRing<T> {
                     return;
                 }
                 delegate.readFx(scPtr, out42);
+            }
+        };
+    }
+
+    static BiConsumer<long[], float[]> createSurfaceFxCommitter(final FxCommitDelegate delegate) {
+        return new BiConsumer<long[], float[]>() {
+            @Override
+            public void accept(long[] args4, float[] vals8) {
+                if (args4 == null || args4.length < 4 || vals8 == null || vals8.length < 8) return;
+                if (delegate == null || args4[0] == 0L || args4[1] == 0L || args4[2] == 0L) {
+                    args4[2] = 0L;
+                    return;
+                }
+                int applied = delegate.commit(
+                        args4[0], args4[1], (int) args4[2], (int) args4[3],
+                        vals8[0], vals8[1], vals8[2], vals8[3],
+                        vals8[4], vals8[5], vals8[6], vals8[7]);
+                args4[2] = applied;
             }
         };
     }

@@ -1494,8 +1494,6 @@ public class FoldHook implements IXposedHookLoadPackage {
                                     scPtr, queryIconCx, queryIconCy, normSpan, isOpen ? 1 : 0, nowNs, sLongs, sFloats);
                             if (!isOpen && growBit != 0) {
                                 isOpen = true;
-                                FoldMath.nativeQueryIconSync(
-                                        scPtr, queryIconCx, queryIconCy, normSpan, 1, nowNs, sLongs, sFloats);
                             }
                             if (sLongs[0] > 0L || sLongs[1] > 0L || sLongs[2] > 0L) {
                                 winFadeStart = sLongs[0];
@@ -2489,7 +2487,7 @@ public class FoldHook implements IXposedHookLoadPackage {
             LaunchLatencyBooster.install(cl);
             ParallelLaunchUnlocker.install(cl);
 
-            XposedBridge.log(TAG + ": Hooked v1.0.4 SmoothCore + RustFrame"
+            XposedBridge.log(TAG + ": Hooked v1.0.5 SmoothCore + RustFrame"
                     + (fMSurface == null ? " [WARN: mSurface=null]" : ""));
             Handler h = getMainHandler();
             if (h != null) {
@@ -5040,6 +5038,20 @@ public class FoldHook implements IXposedHookLoadPackage {
                                 @Override
                                 public int readFx(long scPtr, float[] out42) {
                                     return FoldMath.nativeReadSurfaceFx(scPtr, out42);
+                                }
+                            }));
+                }
+                if (System.getProperties().get("oplus.surface_fx.commit") == null) {
+                    System.getProperties().put("oplus.surface_fx.commit",
+                            SurfStateRing.createSurfaceFxCommitter(new SurfStateRing.FxCommitDelegate() {
+                                @Override
+                                public int commit(
+                                        long txPtr, long scPtr, int flags, int layerOrder,
+                                        float m00, float m10, float m01, float m11,
+                                        float posX, float posY, float alpha, float corner) {
+                                    return FoldMath.nativeCommitPillTx(
+                                            txPtr, scPtr, flags, layerOrder,
+                                            m00, m10, m01, m11, posX, posY, alpha, corner);
                                 }
                             }));
                 }

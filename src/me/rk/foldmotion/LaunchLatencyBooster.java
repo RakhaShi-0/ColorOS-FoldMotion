@@ -54,7 +54,6 @@ final class LaunchLatencyBooster {
     private static final long PREWAKE_DEDUPE_MS = 400L;
     private static final long WARM_TASK_CACHE_MS = 250L;
     private static final long PRIORITY_REAPPLY_MS = 15_000L;
-    private static final int MAIN_UI_NICE = -8;
 
     static final class WarmTaskInfo {
         final String pkg;
@@ -603,6 +602,82 @@ final class LaunchLatencyBooster {
         }
     }
 
+    private static final int MAIN_UI_NICE = -8;
+    private static final int RENDER_THREAD_NICE = -10;
+    private static final int HWUI_TASK_NICE = -8;
+
+    static int classifyThreadTargetNice(String comm) {
+        if (comm == null || comm.isEmpty()) return 0;
+        if ("RenderThread".equals(comm)) return RENDER_THREAD_NICE;
+        if (comm.startsWith("hwuiTask")) return HWUI_TASK_NICE;
+        return 0;
+    }
+
+    private static int elevateThreadNiceIfNeeded(int tid, int targetNice) {
+        if (tid <= 0 || mProcSetThreadPriority == null || targetNice >= 0) return 0;
+        try {
+            int curNice = 0;
+            if (mProcGetThreadPriority != null) {
+                Object curObj = mProcGetThreadPriority.invoke(null, Integer.valueOf(tid));
+                if (curObj instanceof Integer) {
+                    curNice = ((Integer) curObj).intValue();
+                }
+            }
+            if (shouldElevateThreadPriority(curNice, targetNice)) {
+                mProcSetThreadPriority.invoke(null, Integer.valueOf(tid), Integer.valueOf(targetNice));
+                return targetNice;
+            }
+            return curNice;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static void elevateRenderAndHwuiThreads() {
+        if (mProcSetThreadPriority == null) return;
+        try {
+            java.io.File taskDir = new java.io.File("/proc/self/task");
+            java.io.File[] tids = taskDir.listFiles();
+            if (tids == null) return;
+            byte[] buf = new byte[48];
+            for (int i = 0; i < tids.length; i++) {
+                java.io.File td = tids[i];
+                String tidName = td.getName();
+                int tid;
+                try {
+                    tid = Integer.parseInt(tidName);
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                java.io.File commFile = new java.io.File(td, "comm");
+                String comm = null;
+                java.io.FileInputStream fis = null;
+                try {
+                    fis = new java.io.FileInputStream(commFile);
+                    int n = fis.read(buf);
+                    if (n > 0) {
+                        int end = n;
+                        while (end > 0 && (buf[end - 1] == '\n' || buf[end - 1] == '\r' || buf[end - 1] == 0)) {
+                            end--;
+                        }
+                        if (end > 0) {
+                            comm = new String(buf, 0, end);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (fis != null) {
+                        try { fis.close(); } catch (Throwable ignored) {}
+                    }
+                }
+                int target = classifyThreadTargetNice(comm);
+                if (target < 0) {
+                    elevateThreadNiceIfNeeded(tid, target);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private static int elevateLauncherUiPriority(boolean force) {
         initProcessApisOnce();
         if (mProcMyPid == null || mProcSetThreadPriority == null) return 0;
@@ -610,25 +685,16 @@ final class LaunchLatencyBooster {
         if (!force && (now - sLastPriorityBoostMs) < PRIORITY_REAPPLY_MS) {
             return MAIN_UI_NICE;
         }
+        sLastPriorityBoostMs = now;
+        int mainNice = 0;
         try {
             Object pidObj = mProcMyPid.invoke(null);
             if (pidObj instanceof Integer) {
-                int curNice = 0;
-                if (mProcGetThreadPriority != null) {
-                    Object curObj = mProcGetThreadPriority.invoke(null, pidObj);
-                    if (curObj instanceof Integer) {
-                        curNice = ((Integer) curObj).intValue();
-                    }
-                }
-                sLastPriorityBoostMs = now;
-                if (shouldElevateThreadPriority(curNice, MAIN_UI_NICE)) {
-                    mProcSetThreadPriority.invoke(null, pidObj, Integer.valueOf(MAIN_UI_NICE));
-                    return MAIN_UI_NICE;
-                }
-                return curNice;
+                mainNice = elevateThreadNiceIfNeeded(((Integer) pidObj).intValue(), MAIN_UI_NICE);
             }
         } catch (Throwable ignored) {}
-        return 0;
+        elevateRenderAndHwuiThreads();
+        return mainNice;
     }
 
     private static void initOamStartProcessOnce() {

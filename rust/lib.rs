@@ -1681,6 +1681,99 @@ pub fn commit_thumb_alpha(thumb_ptr: i64, alpha: f32, hide_and_detach: bool) -> 
     })
 }
 
+pub const PILL_FLAG_MATRIX: i32 = 1 << 0;
+pub const PILL_FLAG_POS: i32 = 1 << 1;
+pub const PILL_FLAG_RESET_WARP: i32 = 1 << 2;
+pub const PILL_FLAG_RESET_M16: i32 = 1 << 3;
+pub const PILL_FLAG_ALPHA: i32 = 1 << 4;
+pub const PILL_FLAG_LAYER: i32 = 1 << 5;
+pub const PILL_FLAG_SHOW: i32 = 1 << 6;
+pub const PILL_FLAG_HIDE: i32 = 1 << 7;
+
+#[allow(clippy::too_many_arguments)]
+pub fn commit_pill_tx(
+    tx_ptr: i64,
+    sc_ptr: i64,
+    flags: i32,
+    layer_order: i32,
+    m00: f32,
+    m10: f32,
+    m01: f32,
+    m11: f32,
+    pos_x: f32,
+    pos_y: f32,
+    alpha: f32,
+    corner: f32,
+) -> i32 {
+    if tx_ptr == 0 || sc_ptr == 0 || flags == 0 {
+        return 0;
+    }
+    let api = init_native_gui_api();
+    let tx = tx_ptr as usize as *mut c_void;
+    let mut applied = 0i32;
+    unsafe {
+        let _ = with_acquired_sc(api, sc_ptr, |sp| {
+            if (flags & PILL_FLAG_LAYER) != 0 {
+                let mut ok = false;
+                if let Some(f_lay) = api.gui_set_layer {
+                    let _ = f_lay(tx, sp, layer_order);
+                    ok = true;
+                }
+                if let Some(f_cr) = api.gui_set_corner {
+                    let _ = f_cr(tx, sp, corner);
+                    ok = true;
+                }
+                if ok {
+                    applied |= PILL_FLAG_LAYER;
+                }
+            }
+            if (flags & PILL_FLAG_MATRIX) != 0 {
+                if let Some(f_mat) = api.gui_set_matrix {
+                    let _ = f_mat(tx, sp, m00, m10, m01, m11);
+                    applied |= PILL_FLAG_MATRIX;
+                }
+            }
+            if (flags & PILL_FLAG_POS) != 0 {
+                if let Some(f_pos) = api.gui_set_pos {
+                    let _ = f_pos(tx, sp, pos_x, pos_y);
+                    applied |= PILL_FLAG_POS;
+                }
+            }
+            if (flags & PILL_FLAG_RESET_WARP) != 0 {
+                if let Some(fw) = api.gui_set_warp {
+                    let w = WarpEffect::default();
+                    let _ = fw(tx, sp, &w);
+                    applied |= PILL_FLAG_RESET_WARP;
+                }
+            }
+            if (flags & PILL_FLAG_RESET_M16) != 0 {
+                if let Some(fm) = api.gui_set_m4x4 {
+                    let _ = fm(tx, sp, &IDENTITY_16);
+                    applied |= PILL_FLAG_RESET_M16;
+                }
+            }
+            if (flags & PILL_FLAG_ALPHA) != 0 {
+                if let Some(f_al) = api.gui_set_alpha {
+                    let _ = f_al(tx, sp, alpha);
+                    applied |= PILL_FLAG_ALPHA;
+                }
+            }
+            if (flags & PILL_FLAG_SHOW) != 0 {
+                if let Some(f_sh) = api.gui_show {
+                    let _ = f_sh(tx, sp);
+                    applied |= PILL_FLAG_SHOW;
+                }
+            } else if (flags & PILL_FLAG_HIDE) != 0 {
+                if let Some(f_hd) = api.gui_hide {
+                    let _ = f_hd(tx, sp);
+                    applied |= PILL_FLAG_HIDE;
+                }
+            }
+        });
+    }
+    applied
+}
+
 // ============================================================================
 // 64-Slot SurfaceFxSlab & 32-Slot SpringClockSlab
 // ============================================================================
@@ -1898,14 +1991,15 @@ impl SurfaceFxSlab {
             out.growing_open = s.growing_open;
         }
 
-        // Spatial-temporal nearest match among active KIND_WIN slots
+        // Spatial-temporal nearest match among active KIND_WIN slots using resolved direction
+        let eff_open = out.growing_open;
         let mut best_dist = f32::MAX;
         let mut best_ts = 0u64;
         let mut best_idx: Option<usize> = None;
         let have_coords = icon_cx > 0.5 || icon_cy > 0.5;
 
         for (i, w) in self.slots.iter().enumerate() {
-            if w.sc_ptr == 0 || w.kind != KIND_WIN || w.is_open != is_open {
+            if w.sc_ptr == 0 || w.kind != KIND_WIN || w.is_open != eff_open {
                 continue;
             }
             if now_ns < w.last_ts_ns || (now_ns - w.last_ts_ns) > WIN_MATCH_MAX_AGE_NS {
@@ -2493,6 +2587,29 @@ pub extern "C" fn Java_me_rk_foldmotion_FoldMath_nativeCommitThumbAlpha(
     commit_thumb_alpha(thumb_ptr, alpha, hide_and_detach != 0)
 }
 
+#[no_mangle]
+pub extern "C" fn Java_me_rk_foldmotion_FoldMath_nativeCommitPillTx(
+    _env: *mut c_void,
+    _cls: *mut c_void,
+    tx_ptr: i64,
+    sc_ptr: i64,
+    flags: i32,
+    layer_order: i32,
+    m00: f32,
+    m10: f32,
+    m01: f32,
+    m11: f32,
+    pos_x: f32,
+    pos_y: f32,
+    alpha: f32,
+    corner: f32,
+) -> i32 {
+    commit_pill_tx(
+        tx_ptr, sc_ptr, flags, layer_order,
+        m00, m10, m01, m11, pos_x, pos_y, alpha, corner,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2613,6 +2730,22 @@ mod tests {
         assert_eq!(commit_thumb_handoff(0, 0x2000, 1080, 2408), 0);
         assert_eq!(commit_thumb_alpha(0, 0.5, false), 0);
         assert_eq!(commit_reset_surface(0, true, true), 0);
+        assert_eq!(commit_pill_tx(0, 0x1000, 1, 0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0), 0);
+        assert_eq!(commit_pill_tx(0x1000, 0, 1, 0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0), 0);
+    }
+
+    #[test]
+    fn test_query_icon_sync_single_call_direction_flip() {
+        let mut slab = SurfaceFxSlab::new();
+        let now = 8_000_000_000u64;
+        slab.record_win_fade(0x3001, 400.0, 800.0, true, 555, 556, 557, 1.0, 0.3, now - 10_000_000);
+        // Seed icon growing upward -> growing_open=true
+        let _ = slab.query_icon_sync(0x4001, 405.0, 805.0, 0.20, true, now);
+        // Caller passes is_open=false, Rust sees growth 0.20 -> 0.35 and flips growing_open=true:
+        // must match the KIND_WIN slot with is_open=true in a SINGLE call without a 2nd query!
+        let m = slab.query_icon_sync(0x4001, 405.0, 805.0, 0.35, false, now + 16_000_000);
+        assert!(m.growing_open);
+        assert_eq!(m.win_fade_start_ns, 555);
     }
 }
 

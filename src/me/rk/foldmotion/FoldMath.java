@@ -178,6 +178,11 @@ public final class FoldMath {
     public static native int nativeCommitThumbAlpha(
             long thumbPtr, float alpha, int hideAndDetach);
 
+    public static native int nativeCommitPillTx(
+            long txPtr, long scPtr, int flags, int layerOrder,
+            float m00, float m10, float m01, float m11,
+            float posX, float posY, float alpha, float corner);
+
     public static native int nativeComputeAndApplyFrame(
             float p, float cardCx, float cardCy, float screenW, float screenH,
             int isOpen, float weight, float tiltScale, float warpScale,

@@ -394,6 +394,8 @@ public final class ParallelLaunchUnlocker {
 
     private static volatile Class<?> cOplusWorkspace = null;
     private static volatile Class<?> cOplusDragLayer = null;
+    private static volatile Class<?> cCellLayout = null;
+    private static volatile Class<?> cAllAppsView = null;
 
     // Reflection caches for OplusDepthController
     private static volatile Field fDepthSurface = null;
@@ -480,8 +482,15 @@ public final class ParallelLaunchUnlocker {
 
     private static boolean installLayerRefCountHook(ClassLoader cl) {
         try {
-            cOplusWorkspace = cl.loadClass("com.android.launcher3.OplusWorkspace");
-            cOplusDragLayer = cl.loadClass("com.android.launcher3.OplusDragLayer");
+            cOplusWorkspace = Class.forName("com.android.launcher3.OplusWorkspace", false, cl);
+            cOplusDragLayer = Class.forName("com.android.launcher3.OplusDragLayer", false, cl);
+            try {
+                cCellLayout = Class.forName("com.android.launcher3.CellLayout", false, cl);
+            } catch (Throwable ignored) {}
+            try {
+                cAllAppsView = Class.forName(
+                        "com.android.launcher3.allapps.OplusLauncherAllAppsContainerView", false, cl);
+            } catch (Throwable ignored) {}
             try {
                 sViewGetLayerType = View.class.getMethod("getLayerType");
             } catch (Throwable ignored) {}
@@ -492,7 +501,10 @@ public final class ParallelLaunchUnlocker {
                     Object self = param.thisObject;
                     if (!(self instanceof View)) return;
                     Class<?> cls = self.getClass();
-                    if (cls != cOplusWorkspace && cls != cOplusDragLayer) return;
+                    if (cls != cOplusWorkspace && cls != cOplusDragLayer
+                            && cls != cCellLayout && cls != cAllAppsView) {
+                        return;
+                    }
                     if (param.args == null || param.args.length < 1 || !(param.args[0] instanceof Integer)) {
                         return;
                     }
@@ -710,7 +722,10 @@ public final class ParallelLaunchUnlocker {
                                 Object wm = fDepthWm.get(param.thisObject);
                                 if (wm != null) {
                                     sLatestWmObj = wm;
-                                    sLatestZoomTokenRef = new WeakReference<Object>(token);
+                                    WeakReference<Object> curTokRef = sLatestZoomTokenRef;
+                                    if (curTokRef == null || curTokRef.get() != token) {
+                                        sLatestZoomTokenRef = new WeakReference<Object>(token);
+                                    }
                                     float dispatchVal = Float.isNaN(effective) ? 0f : effective;
                                     sZoomCoalescer.submit(dispatchVal);
                                     param.setResult(Boolean.TRUE);
