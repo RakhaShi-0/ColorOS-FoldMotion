@@ -1520,11 +1520,15 @@ public class FoldHook implements IXposedHookLoadPackage {
                                         && (nowNs - sWidgetOpenSetNs) < 2_500_000_000L;
                                 boolean recentCloseW = !isOpen && sActiveWidgetCloseEndSx > 0.18f
                                         && (nowNs - sWidgetCloseSetNs) < 2_500_000_000L;
-                                boolean nonSquareBuf = iw > 0 && ih > 0
+                                float screenSignedAsp = sw / Math.max(1f, sh);
+                                float bufSignedAsp = (ih > 0) ? (((float) iw) / (float) ih) : 0f;
+                                boolean isScreenAspectBuf = iw > 0 && ih > 0
+                                        && Math.abs(bufSignedAsp - screenSignedAsp) <= 0.08f;
+                                boolean nonSquareBuf = iw > 0 && ih > 0 && !isScreenAspectBuf
                                         && Math.abs(iw - ih) > Math.max(8, Math.min(iw, ih) / 8);
                                 int widgetBufMin = Math.round(Math.min(sw, sh) * 0.28f);
                                 int widgetBufMax = Math.round(Math.min(sw, sh) * 0.72f);
-                                boolean squareWidgetBuf = iw > widgetBufMin && ih > widgetBufMin
+                                boolean squareWidgetBuf = !isScreenAspectBuf && iw > widgetBufMin && ih > widgetBufMin
                                         && Math.min(iw, ih) < widgetBufMax
                                         && (isOpen ? (iconStartSpan > 0.25f) : (normSpan > 0.22f));
                                 if (recentOpenW || recentCloseW || isActiveWidgetSession(isOpen, nowNs)
@@ -1562,11 +1566,15 @@ public class FoldHook implements IXposedHookLoadPackage {
                                     && (nowNs - sWidgetOpenSetNs) < 2_500_000_000L;
                             boolean recentCloseW = !isOpen && sActiveWidgetCloseEndSx > 0.18f
                                     && (nowNs - sWidgetCloseSetNs) < 2_500_000_000L;
-                            boolean nonSquareBuf = iw > 0 && ih > 0
+                            float screenSignedAsp = sw / Math.max(1f, sh);
+                            float bufSignedAsp = (ih > 0) ? (((float) iw) / (float) ih) : 0f;
+                            boolean isScreenAspectBuf = iw > 0 && ih > 0
+                                    && Math.abs(bufSignedAsp - screenSignedAsp) <= 0.08f;
+                            boolean nonSquareBuf = iw > 0 && ih > 0 && !isScreenAspectBuf
                                     && Math.abs(iw - ih) > Math.max(8, Math.min(iw, ih) / 8);
                             int widgetBufMin = Math.round(Math.min(sw, sh) * 0.28f);
                             int widgetBufMax = Math.round(Math.min(sw, sh) * 0.72f);
-                            boolean squareWidgetBuf = iw > widgetBufMin && ih > widgetBufMin
+                            boolean squareWidgetBuf = !isScreenAspectBuf && iw > widgetBufMin && ih > widgetBufMin
                                     && Math.min(iw, ih) < widgetBufMax
                                     && (isOpen ? (sIconStartSpan > 0.25f) : (normSpan > 0.22f));
                             if (recentOpenW || recentCloseW || isActiveWidgetSession(isOpen, nowNs)
@@ -1616,7 +1624,9 @@ public class FoldHook implements IXposedHookLoadPackage {
                         } else {
                             sIconCloseRamping = false;
                         }
-                        if (Math.abs(iw - ih) > Math.max(8, Math.min(iw, ih) / 10)) {
+                        boolean screenAspectRampSkip = ih > 0
+                                && Math.abs((((float) iw) / (float) ih) - (sw / Math.max(1f, sh))) <= 0.08f;
+                        if (!screenAspectRampSkip && Math.abs(iw - ih) > Math.max(8, Math.min(iw, ih) / 10)) {
                             float uW = Math.max(0f, Math.min(1f, (p - 0.38f) / 0.24f));
                             weight *= uW * uW * (3f - 2f * uW);
                         }
