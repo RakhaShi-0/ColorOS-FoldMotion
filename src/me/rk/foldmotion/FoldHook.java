@@ -2230,8 +2230,8 @@ public class FoldHook implements IXposedHookLoadPackage {
                     float r = ((Float) param.args[0]).floatValue();
                     if (TL_IN_ICON_UPDATER.get()) {
                         int iw = sLastIconCropW;
-                        if (iw > 16 && sCurIconSpanForCorner <= 0.28f) {
-                            sLastIconCornerRatio = Math.max(0.0f, Math.min(0.50f, r / iw));
+                        if (iw > 16 && sCurIconSpanForCorner <= 0.28f && r > 1.0f) {
+                            sLastIconCornerRatio = Math.max(0.04f, Math.min(0.50f, r / iw));
                             if (param.args.length >= 2 && param.args[1] instanceof Float) {
                                 sLastIconCornerWeight = ((Float) param.args[1]).floatValue();
                             }
