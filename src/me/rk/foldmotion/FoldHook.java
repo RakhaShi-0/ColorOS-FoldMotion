@@ -418,6 +418,7 @@ public class FoldHook implements IXposedHookLoadPackage {
     private static volatile float sLastIconCornerWeight = 0.90f;
     private static volatile int sLastIconCornerVersion = 1;
     private static volatile long sLastIconCornerNs = 0L;
+    private static volatile float sCurIconSpanForCorner = 1f;
     private static volatile long sLastIconCaptureNs = 0L;
     private static volatile float sSysIconCornerRatio = 0f;
     private static volatile float sSysIconCornerWeight = 0.95f;
@@ -1411,6 +1412,20 @@ public class FoldHook implements IXposedHookLoadPackage {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     TL_IN_ICON_UPDATER.set(BOOL_TRUE);
+                    try {
+                        if (fIconLayerW != null && param.thisObject != null) {
+                            int iw = fIconLayerW.getInt(param.thisObject);
+                            if (iw > 16) sLastIconCropW = iw;
+                        }
+                        if (param.args != null && param.args.length >= 3 && param.args[2] instanceof RectF) {
+                            RectF rect = (RectF) param.args[2];
+                            float sw = sScreenW;
+                            float sh = sScreenH;
+                            sCurIconSpanForCorner = (sw > sh)
+                                    ? (rect.height() / Math.max(1f, sh))
+                                    : (rect.width() / Math.max(1f, sw));
+                        }
+                    } catch (Throwable ignored) {}
                 }
 
                 @Override
@@ -2214,14 +2229,14 @@ public class FoldHook implements IXposedHookLoadPackage {
                     float r = ((Float) param.args[0]).floatValue();
                     if (TL_IN_ICON_UPDATER.get()) {
                         int iw = sLastIconCropW;
-                        if (iw > 16) {
+                        if (iw > 16 && sCurIconSpanForCorner <= 0.28f) {
                             sLastIconCornerRatio = Math.max(0.0f, Math.min(0.50f, r / iw));
-                        }
-                        if (param.args.length >= 2 && param.args[1] instanceof Float) {
-                            sLastIconCornerWeight = ((Float) param.args[1]).floatValue();
-                        }
-                        if (param.args.length >= 3 && param.args[2] instanceof Integer) {
-                            sLastIconCornerVersion = ((Integer) param.args[2]).intValue();
+                            if (param.args.length >= 2 && param.args[1] instanceof Float) {
+                                sLastIconCornerWeight = ((Float) param.args[1]).floatValue();
+                            }
+                            if (param.args.length >= 3 && param.args[2] instanceof Integer) {
+                                sLastIconCornerVersion = ((Integer) param.args[2]).intValue();
+                            }
                         }
                         sLastIconCornerNs = System.nanoTime();
                         sLastIconCaptureNs = sLastIconCornerNs;
@@ -2238,7 +2253,14 @@ public class FoldHook implements IXposedHookLoadPackage {
                     }
                     SurfState st = getSurfState(sc);
                     if (st == null) return;
-                    if (r <= 0.5f) return;
+                    if (r <= 0.5f) {
+                        boolean openingFallback = !st.seenFirstFrame
+                                && (System.nanoTime() - sLastOpenSxNs) < 120_000_000L
+                                && sLastOpenSx > 0.14f;
+                        boolean openingWindow = FoldConfig.sIconSync && !st.isIconSurface
+                                && st.dir >= 0f && ((st.prevSx > 0.08f && st.prevSx < 0.94f) || openingFallback);
+                        if (!openingWindow) return;
+                    }
                     boolean override = false;
                     float outR = r;
                     boolean overrideWeight = false;
@@ -2285,9 +2307,9 @@ public class FoldHook implements IXposedHookLoadPackage {
                                     ? sLastIconCornerRatio
                                     : (sSysIconCornerRatio > 0.0f ? sSysIconCornerRatio : 0.265f);
                             float targetR = baseW * ratio;
-                            float targetW = (sSysIconCornerWeight > 0.05f)
-                                    ? sSysIconCornerWeight
-                                    : (freshCorner ? sLastIconCornerWeight : 0.99f);
+                            float targetW = freshCorner
+                                    ? sLastIconCornerWeight
+                                    : (sSysIconCornerWeight > 0.05f ? sSysIconCornerWeight : 0.99f);
                             float w0 = (param.args.length >= 2 && param.args[1] instanceof Float)
                                     ? ((Float) param.args[1]).floatValue()
                                     : 0.60f;
