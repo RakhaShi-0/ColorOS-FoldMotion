@@ -53,7 +53,7 @@ final class LaunchLatencyBooster {
     private static final long FAST_CLICK_DEBOUNCE_MS = 55L;
     private static final long PREWAKE_DEDUPE_MS = 400L;
     private static final long WARM_TASK_CACHE_MS = 250L;
-    private static final long PRIORITY_REAPPLY_MS = 15_000L;
+    private static final long PRIORITY_REAPPLY_MS = 1_200L;
 
     static final class WarmTaskInfo {
         final String pkg;
