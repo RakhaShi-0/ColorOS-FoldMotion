@@ -542,7 +542,7 @@ pub extern "C" fn Java_me_rk_foldmotion_FoldMath_nativeComputeIconCornerSync(
     let u = fast_pow(cos_base, 0.72);
     let u_w = fast_pow(u, 0.65);
     let mut out = [0.0f32; 3];
-    out[0] = if target_r > r { r + (target_r - r) * u } else { r };
+    out[0] = r + (target_r - r) * u;
     out[1] = w0 + (target_w - w0) * u_w;
     out[2] = u;
     unsafe {

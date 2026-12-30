@@ -511,7 +511,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                 if (sc >= 0f) {
                     float layoutSize = android.provider.Settings.System.getFloat(cr, "layout_icon_size", 60.0f);
                     float denom = Math.max(40f, layoutSize);
-                    sSysIconCornerRatio = Math.max(0.08f, Math.min(0.50f, sc / denom));
+                    sSysIconCornerRatio = Math.max(0.0f, Math.min(0.50f, sc / denom));
                 }
                 if (sw >= 0f && sw <= 1.2f) {
                     sSysIconCornerWeight = sw;
@@ -2203,7 +2203,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                     if (TL_IN_ICON_UPDATER.get()) {
                         int iw = sLastIconCropW;
                         if (iw > 16) {
-                            sLastIconCornerRatio = Math.max(0.05f, Math.min(0.50f, r / iw));
+                            sLastIconCornerRatio = Math.max(0.0f, Math.min(0.50f, r / iw));
                         }
                         if (param.args.length >= 2 && param.args[1] instanceof Float) {
                             sLastIconCornerWeight = ((Float) param.args[1]).floatValue();
@@ -2269,9 +2269,9 @@ public class FoldHook implements IXposedHookLoadPackage {
                             float baseW = (st.lastCropW > minDim * 0.10f && st.lastCropH > minDim * 0.10f)
                                     ? Math.min(st.lastCropW, st.lastCropH)
                                     : minDim;
-                            float ratio = (sSysIconCornerRatio > 0.04f)
-                                    ? (freshCorner ? Math.max(sSysIconCornerRatio, sLastIconCornerRatio) : sSysIconCornerRatio)
-                                    : (freshCorner ? sLastIconCornerRatio : 0.265f);
+                            float ratio = freshCorner
+                                    ? sLastIconCornerRatio
+                                    : (sSysIconCornerRatio > 0.0f ? sSysIconCornerRatio : 0.265f);
                             float targetR = baseW * ratio;
                             float targetW = (sSysIconCornerWeight > 0.05f)
                                     ? sSysIconCornerWeight
@@ -2284,7 +2284,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                             if (FoldMath.isLoaded()) {
                                 float[] c3 = TL_CORNER_3ARG.get();
                                 FoldMath.nativeComputeIconCornerSync(p, endCornerP, r, targetR, w0, targetW, c3);
-                                if (targetR > r) {
+                                if (Math.abs(targetR - r) > 0.5f) {
                                     outR = c3[0];
                                     override = true;
                                 }
@@ -2302,7 +2302,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                                 float k = Math.max(0f, Math.min(1f, p / endCornerP));
                                 float cosBase = (float) (0.5 * (1.0 + Math.cos(k * Math.PI)));
                                 u = fastPow(cosBase, 0.72f);
-                                if (targetR > r) {
+                                if (Math.abs(targetR - r) > 0.5f) {
                                     outR = r + (targetR - r) * u;
                                     override = true;
                                 }
