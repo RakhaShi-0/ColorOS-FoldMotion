@@ -4,7 +4,6 @@ import android.content.ComponentName;
 import android.os.SystemClock;
 import android.view.SurfaceControl;
 import android.view.View;
-import android.view.ViewGroup;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
@@ -459,13 +458,11 @@ public final class ParallelLaunchUnlocker {
     private static final ThreadLocal<Boolean> TL_EVICTING_ICON = new ThreadLocal<Boolean>() {
         @Override protected Boolean initialValue() { return Boolean.FALSE; }
     };
-    private static final ThreadLocal<View> TL_SUPPRESS_DRAGLAYER = new ThreadLocal<View>();
 
     private static volatile Class<?> cOplusWorkspace = null;
     private static volatile Class<?> cOplusDragLayer = null;
     private static volatile Class<?> cCellLayout = null;
     private static volatile Class<?> cAllAppsView = null;
-    private static volatile Class<?> cBlockableListenerView = null;
 
     // Reflection caches for OplusDepthController
     private static volatile Field fDepthSurface = null;
@@ -542,75 +539,12 @@ public final class ParallelLaunchUnlocker {
         boolean[] depthRes = installDepthHooks(cl);
         boolean iconPoolOk = installIconPoolHooks(cl);
         boolean multiOpenOk = installMultiOpenHooks(cl);
-        boolean listenerSuppressOk = installDragLayerListenerSuppression(cl);
 
         XposedBridge.log(TAG + ": ParallelLaunchUnlocker active (layerRefCount=" + layerOk
                 + ", depthTx=" + depthRes[0]
                 + ", zoomAsync=" + depthRes[1]
                 + ", iconPool=" + (iconPoolOk ? ICON_POOL_CAPACITY : 0)
-                + ", multiOpen=" + (multiOpenOk ? MULTI_OPEN_MAX_CONCURRENT : 0)
-                + ", listenerSuppress=" + listenerSuppressOk + ")");
-    }
-
-    private static boolean installDragLayerListenerSuppression(ClassLoader cl) {
-        try {
-            if (cOplusDragLayer == null) {
-                cOplusDragLayer = Class.forName("com.android.launcher3.OplusDragLayer", false, cl);
-            }
-            cBlockableListenerView = Class.forName(
-                    "com.android.launcher3.views.BlockableListenerView", false, cl);
-            XC_MethodHook viewOpHook = new XC_MethodHook() {
-                private final ThreadLocal<long[]> mState = new ThreadLocal<long[]>() {
-                    @Override protected long[] initialValue() { return new long[2]; }
-                };
-
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    long[] st = mState.get();
-                    st[0] = (st[0] << 1);
-                    if (!FoldConfig.sEnabled) return;
-                    Object self = param.thisObject;
-                    if (self == null || self.getClass() != cOplusDragLayer) return;
-                    if (param.args == null || param.args.length < 1 || param.args[0] == null) return;
-                    if (param.args[0].getClass() != cBlockableListenerView) return;
-                    st[0] |= 1L;
-                    if (st[1]++ == 0L) {
-                        TL_SUPPRESS_DRAGLAYER.set((View) self);
-                    }
-                }
-
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    long[] st = mState.get();
-                    if ((st[0] & 1L) != 0L) {
-                        if (--st[1] <= 0L) {
-                            st[1] = 0L;
-                            TL_SUPPRESS_DRAGLAYER.set(null);
-                        }
-                    }
-                    st[0] >>>= 1;
-                }
-            };
-            XposedBridge.hookAllMethods(ViewGroup.class, "addView", viewOpHook);
-            XposedBridge.hookAllMethods(ViewGroup.class, "removeView", viewOpHook);
-
-            XC_MethodHook skipRelayoutHook = new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    if (!FoldConfig.sEnabled) return;
-                    Object self = param.thisObject;
-                    if (self != null && TL_SUPPRESS_DRAGLAYER.get() == self) {
-                        param.setResult(null);
-                    }
-                }
-            };
-            XposedBridge.hookAllMethods(View.class, "requestLayout", skipRelayoutHook);
-            XposedBridge.hookAllMethods(View.class, "invalidate", skipRelayoutHook);
-            return true;
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + ": [WARN] listenerSuppress hook skip: " + t.getMessage());
-            return false;
-        }
+                + ", multiOpen=" + (multiOpenOk ? MULTI_OPEN_MAX_CONCURRENT : 0) + ")");
     }
 
     private static volatile Method sViewGetLayerType = null;
@@ -1267,23 +1201,14 @@ public final class ParallelLaunchUnlocker {
             if (holder == null) return null;
             try {
                 SurfaceControl sc = (SurfaceControl) mHolderGetSc.invoke(holder);
-                long scPtr = getScPtr(sc);
-                if (sc != null && sc.isValid() && (fScNativeObj == null || scPtr != 0L)) {
-                    if (parent != null && isScValidAndLive(parent)) {
-                        long parentPtr = getScPtr(parent);
-                        int reqCaps = FoldMath.CAP_TX_POOL | FoldMath.CAP_REPARENT;
-                        boolean reparented = (scPtr != 0L && parentPtr != 0L
-                                && FoldMath.isLoaded()
-                                && (FoldMath.getDirectGuiCaps() & reqCaps) == reqCaps
-                                && FoldMath.nativeCommitReparent(scPtr, parentPtr) > 0);
-                        if (!reparented && mTxReparent != null) {
-                            SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
-                            try {
-                                mTxReparent.invoke(tx, sc, parent);
-                                tx.apply();
-                            } finally {
-                                tx.close();
-                            }
+                if (isScValidAndLive(sc)) {
+                    if (parent != null && isScValidAndLive(parent) && mTxReparent != null) {
+                        SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
+                        try {
+                            mTxReparent.invoke(tx, sc, parent);
+                            tx.apply();
+                        } finally {
+                            tx.close();
                         }
                     }
                     return holder;

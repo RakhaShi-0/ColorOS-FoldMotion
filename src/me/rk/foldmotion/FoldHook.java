@@ -5190,51 +5190,29 @@ public class FoldHook implements IXposedHookLoadPackage {
                 } catch (Throwable ignored) {}
             }
             if (!cleanList.isEmpty()) {
-                boolean hasNativePool = FoldMath.isLoaded()
-                        && (FoldMath.getDirectGuiCaps() & FoldMath.CAP_TX_POOL) != 0;
-                java.util.ArrayList<SurfaceControl> javaFallback = null;
-                for (int i = 0; i < cleanList.size(); i++) {
-                    SurfaceControl sc = cleanList.get(i);
-                    if (sc == null || !sc.isValid()) continue;
-                    clearColdThumbSurfState(sc);
-                    long ptr = hasNativePool ? extractScPtr(sc) : 0L;
-                    if (ptr != 0L && sc != curThumb
-                            && FoldMath.nativeCommitResetSurface(ptr, 1, 1) > 0
-                            && FoldMath.nativeCommitThumbAlpha(ptr, 0f, 1) > 0) {
-                        continue;
-                    }
-                    if (javaFallback == null) {
-                        javaFallback = new java.util.ArrayList<SurfaceControl>();
-                    }
-                    javaFallback.add(sc);
-                }
-                if (javaFallback != null && !javaFallback.isEmpty()) {
-                    SurfaceControl.Transaction tx = null;
-                    try {
-                        tx = new SurfaceControl.Transaction();
-                        for (int i = 0; i < javaFallback.size(); i++) {
-                            SurfaceControl sc = javaFallback.get(i);
-                            if (sc == null || !sc.isValid()) continue;
-                            long ptr = hasNativePool ? extractScPtr(sc) : 0L;
-                            if (ptr == 0L || FoldMath.nativeCommitResetSurface(ptr, 1, 1) <= 0) {
-                                if (sWarpSupported && mSetWarpEffect != null) {
-                                    try { mSetWarpEffect.invoke(tx, sc, false, IDENTITY_WARP_24); } catch (Throwable ignored) {}
-                                }
-                                if (sMatrix4x4Supported && mTxSetMatrix4x4 != null) {
-                                    try { mTxSetMatrix4x4.invoke(tx, sc, IDENTITY_16); } catch (Throwable ignored) {}
-                                }
-                            }
-                            tx.hide(sc);
-                            if (sc != curThumb) {
-                                tx.remove(sc);
-                            }
+                SurfaceControl.Transaction tx = null;
+                try {
+                    tx = new SurfaceControl.Transaction();
+                    for (int i = 0; i < cleanList.size(); i++) {
+                        SurfaceControl sc = cleanList.get(i);
+                        if (sc == null || !sc.isValid()) continue;
+                        clearColdThumbSurfState(sc);
+                        if (sWarpSupported && mSetWarpEffect != null) {
+                            try { mSetWarpEffect.invoke(tx, sc, false, IDENTITY_WARP_24); } catch (Throwable ignored) {}
                         }
-                        tx.apply();
-                    } catch (Throwable ignored) {
-                    } finally {
-                        if (tx != null) {
-                            try { tx.close(); } catch (Throwable ignored) {}
+                        if (sMatrix4x4Supported && mTxSetMatrix4x4 != null) {
+                            try { mTxSetMatrix4x4.invoke(tx, sc, IDENTITY_16); } catch (Throwable ignored) {}
                         }
+                        tx.hide(sc);
+                        if (sc != curThumb) {
+                            tx.remove(sc);
+                        }
+                    }
+                    tx.apply();
+                } catch (Throwable ignored) {
+                } finally {
+                    if (tx != null) {
+                        try { tx.close(); } catch (Throwable ignored) {}
                     }
                 }
             }
@@ -5959,20 +5937,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                 }
                 trackColdThumbSc(thumbSc);
                 SurfaceControl taskLeash = sColdShowDirectParent;
-                long thumbPtr = extractScPtr(thumbSc);
-                long parentPtr = (taskLeash != null && taskLeash.isValid()) ? extractScPtr(taskLeash) : 0L;
-                int caps = FoldMath.getDirectGuiCaps();
-                if (thumbPtr != 0L && FoldMath.isLoaded() && (caps & FoldMath.CAP_TX_POOL) != 0) {
-                    if (FoldMath.nativeCommitThumbHandoff(
-                            thumbPtr, parentPtr,
-                            Math.max(1, Math.round(sScreenW)), Math.max(1, Math.round(sScreenH))) > 0) {
-                        clearColdThumbSurfState(thumbSc);
-                    } else {
-                        thumbSc = fallbackJavaHandoff(thumbSc, taskLeash);
-                    }
-                } else {
-                    thumbSc = fallbackJavaHandoff(thumbSc, taskLeash);
-                }
+                thumbSc = fallbackJavaHandoff(thumbSc, taskLeash);
             }
             if (thumbSc != null) {
                 startColdThumbFadeOut(thumbSc);
