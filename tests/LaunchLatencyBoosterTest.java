@@ -155,6 +155,7 @@ public final class LaunchLatencyBoosterTest {
         assertEq("RenderThread target nice", -10, LaunchLatencyBooster.classifyThreadTargetNice("RenderThread"));
         assertEq("hwuiTask0 target nice", -8, LaunchLatencyBooster.classifyThreadTargetNice("hwuiTask0"));
         assertEq("hwuiTask1 target nice", -8, LaunchLatencyBooster.classifyThreadTargetNice("hwuiTask1"));
+        assertEq("1.raster target nice", -8, LaunchLatencyBooster.classifyThreadTargetNice("1.raster"));
         assertEq("launcher-loader untouched", 0, LaunchLatencyBooster.classifyThreadTargetNice("launcher-loader"));
         assertEq("null thread comm untouched", 0, LaunchLatencyBooster.classifyThreadTargetNice(null));
     }

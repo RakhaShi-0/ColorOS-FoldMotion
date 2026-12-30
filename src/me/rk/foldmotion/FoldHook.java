@@ -2494,6 +2494,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                 h.postDelayed(new Runnable() {
                     @Override public void run() {
                         initRuntimeOnce();
+                        LaunchLatencyBooster.refreshThreadPrioritiesAsync();
                     }
                 }, 600L);
             }
@@ -4198,7 +4199,7 @@ public class FoldHook implements IXposedHookLoadPackage {
             // but never suppress genuine workspace/dock/parallel icon launches.
             if (!st.seenFirstFrame) {
                 st.seenFirstFrame = true;
-                boolean recentIconLaunch = (nowNs - sLastIconLaunchNs) <= 800_000_000L
+                boolean recentIconLaunch = (nowNs - sLastIconLaunchNs) <= 1_400_000_000L
                         && sLastIconLaunchNs >= sLastRecentsLaunchNs;
                 boolean recentWidgetLaunch = isWidgetTarget
                         || (sPreStartIsWidget && (nowNs - sWidgetOpenSetNs) < 2_500_000_000L);
@@ -5347,11 +5348,19 @@ public class FoldHook implements IXposedHookLoadPackage {
                                 }
                                 if (animLeash != null && attachColdThumbToParent(stObj, thumbSc, animLeash)) {
                                     sColdThumbAttachedSc = thumbSc;
+                                    SurfState stParent = getOrCreateSurfState(animLeash, 0.14f, 1f, true);
+                                    if (stParent != null) {
+                                        synchronized (stParent) {
+                                            stParent.isIconSurface = false;
+                                            stParent.dir = 1f;
+                                            stParent.suppressThisTransition = false;
+                                        }
+                                    }
                                     return;
                                 }
                             }
 
-                            // Fallback: lockstep mirror if opening parent leash is unavailable
+                            // Fallback: lockstep mirror + full FoldMotion warp/tilt directly on thumbSc until animLeash exists
                             mRthUpdateCrop.invoke(param.thisObject, tp, (RectF) rectObj);
                             Object clipObj = fRthClipRect.get(param.thisObject);
                             if (!(clipObj instanceof Rect)) return;
@@ -5362,6 +5371,20 @@ public class FoldHook implements IXposedHookLoadPackage {
                             float y = ((Float) mTpGetY.invoke(tp)).floatValue();
                             float alpha = ((Float) mTpGetAlpha.invoke(tp)).floatValue();
                             if (alpha <= 0f) return;
+
+                            SurfState stThumb = getOrCreateSurfState(thumbSc, scale, 1f, true);
+                            if (stThumb != null) {
+                                synchronized (stThumb) {
+                                    stThumb.isIconSurface = false;
+                                    stThumb.dir = 1f;
+                                    stThumb.suppressThisTransition = false;
+                                    stThumb.isWidgetTarget = sPreStartIsWidget;
+                                    stThumb.lastCropLeft = clip.left;
+                                    stThumb.lastCropTop = clip.top;
+                                    stThumb.lastCropW = clip.width();
+                                    stThumb.lastCropH = clip.height();
+                                }
+                            }
 
                             Matrix mat = TL_THUMB_MAT.get();
                             float[] mv = TL_M9.get();
@@ -5381,6 +5404,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                             float rw = ((Float) mTpGetRadiusWeight.invoke(tp)).floatValue();
                             int cv = ((Integer) mTpGetCornerVer.invoke(tp)).intValue();
                             mPropsSetCorner3.invoke(props, Float.valueOf(rad), Float.valueOf(rw), Integer.valueOf(cv));
+                            applyAppWindowEffects(props, thumbSc, mv, false);
                         } catch (Throwable ignored) {}
                     }
                 });
@@ -5435,11 +5459,16 @@ public class FoldHook implements IXposedHookLoadPackage {
                             sWidgetOpenSetNs = System.nanoTime();
                             sLastIconLaunchNs = System.nanoTime();
                         } else {
+                            sLastIconLaunchNs = System.nanoTime();
+                            markOpenLaunchStarted();
                             Drawable icon = extractIconFromView(v);
                             if (icon != null) {
                                 sPreStartIconRef = new WeakReference<Drawable>(icon);
                             }
                         }
+                    } else {
+                        sLastIconLaunchNs = System.nanoTime();
+                        markOpenLaunchStarted();
                     }
                     sPreStartIsWidget = isWidget;
                     if (ctx == null && mHelperGetLauncher != null && param.thisObject != null) {
@@ -5485,7 +5514,7 @@ public class FoldHook implements IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(helperV2Cls, "updateAppLaunchWindowAnim", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    sPreStartHandoffUntilNs = System.nanoTime() + 450_000_000L;
+                    sPreStartHandoffUntilNs = System.nanoTime() + 1_200_000_000L;
                     if (sColdPreStartActive) {
                         scheduleColdThumbAutoRelease();
                     }
@@ -5615,6 +5644,10 @@ public class FoldHook implements IXposedHookLoadPackage {
                 protected void afterHookedMethod(MethodHookParam param) {
                     if (Boolean.TRUE.equals(param.getResult())) {
                         sPreStartShownForTap = true;
+                        if (!sPreStartIsWidget) {
+                            sLastIconLaunchNs = System.nanoTime();
+                            sPreStartHandoffUntilNs = sLastIconLaunchNs + 1_200_000_000L;
+                        }
                         boolean wasWarmPrepared = sWarmPreStartPrepared;
                         sWarmPreStartPrepared = false;
                         if (mGetThumbSc != null) {
@@ -6011,6 +6044,24 @@ public class FoldHook implements IXposedHookLoadPackage {
         clearColdThumbSurfState(thumbSc);
     }
 
+    private static void resetThumbSurfaceFullscreenProps(Object props, SurfaceControl thumbSc) throws Throwable {
+        Matrix mat = TL_THUMB_MAT.get();
+        float[] mv = TL_M9.get();
+        mv[0] = 1f; mv[1] = 0f; mv[2] = 0f;
+        mv[3] = 0f; mv[4] = 1f; mv[5] = 0f;
+        mv[6] = 0f; mv[7] = 0f; mv[8] = 1f;
+        mat.setValues(mv);
+        mPropsSetMatrix.invoke(props, mat);
+        clearColdThumbWarpProps(props, thumbSc);
+        Rect crop = TL_CROP_TMP.get();
+        crop.set(0, 0, Math.max(1, Math.round(sScreenW)), Math.max(1, Math.round(sScreenH)));
+        mPropsSetCrop.invoke(props, crop);
+        if (mPropsSetAlpha != null) {
+            mPropsSetAlpha.invoke(props, Float.valueOf(1f));
+        }
+        mPropsSetCorner3.invoke(props, Float.valueOf(0f), Float.valueOf(0f), Integer.valueOf(0));
+    }
+
     private static boolean attachColdThumbToParent(Object surfaceTxObj, SurfaceControl thumbSc, SurfaceControl parentSc) {
         if (surfaceTxObj == null || thumbSc == null || parentSc == null
                 || mForSurface == null || mPropsReparent == null || mPropsSetLayer == null) {
@@ -6021,19 +6072,7 @@ public class FoldHook implements IXposedHookLoadPackage {
             if (props == null) return false;
             mPropsReparent.invoke(props, parentSc);
             mPropsSetLayer.invoke(props, Integer.valueOf(Integer.MAX_VALUE));
-            Matrix mat = TL_THUMB_MAT.get();
-            float[] mv = TL_M9.get();
-            mv[0] = 1f; mv[1] = 0f; mv[2] = 0f;
-            mv[3] = 0f; mv[4] = 1f; mv[5] = 0f;
-            mv[6] = 0f; mv[7] = 0f; mv[8] = 1f;
-            mat.setValues(mv);
-            mPropsSetMatrix.invoke(props, mat);
-            clearColdThumbWarpProps(props, thumbSc);
-            mPropsSetCrop.invoke(props, new Rect(0, 0, Math.max(1, Math.round(sScreenW)), Math.max(1, Math.round(sScreenH))));
-            if (mPropsSetAlpha != null) {
-                mPropsSetAlpha.invoke(props, Float.valueOf(1f));
-            }
-            mPropsSetCorner3.invoke(props, Float.valueOf(0f), Float.valueOf(0f), Integer.valueOf(0));
+            resetThumbSurfaceFullscreenProps(props, thumbSc);
             if (mPropsSetShow != null) {
                 mPropsSetShow.invoke(props);
             }
@@ -6059,19 +6098,7 @@ public class FoldHook implements IXposedHookLoadPackage {
             }
             Object props = mForSurface.invoke(surfaceTxObj, thumbSc);
             if (props == null) return;
-            Matrix mat = TL_THUMB_MAT.get();
-            float[] mv = TL_M9.get();
-            mv[0] = 1f; mv[1] = 0f; mv[2] = 0f;
-            mv[3] = 0f; mv[4] = 1f; mv[5] = 0f;
-            mv[6] = 0f; mv[7] = 0f; mv[8] = 1f;
-            mat.setValues(mv);
-            mPropsSetMatrix.invoke(props, mat);
-            clearColdThumbWarpProps(props, thumbSc);
-            mPropsSetCrop.invoke(props, new Rect(0, 0, Math.max(1, Math.round(sScreenW)), Math.max(1, Math.round(sScreenH))));
-            if (mPropsSetAlpha != null) {
-                mPropsSetAlpha.invoke(props, Float.valueOf(1f));
-            }
-            mPropsSetCorner3.invoke(props, Float.valueOf(0f), Float.valueOf(0f), Integer.valueOf(0));
+            resetThumbSurfaceFullscreenProps(props, thumbSc);
         } catch (Throwable ignored) {}
     }
 

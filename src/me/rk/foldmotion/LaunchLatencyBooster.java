@@ -609,8 +609,20 @@ final class LaunchLatencyBooster {
     static int classifyThreadTargetNice(String comm) {
         if (comm == null || comm.isEmpty()) return 0;
         if ("RenderThread".equals(comm)) return RENDER_THREAD_NICE;
-        if (comm.startsWith("hwuiTask")) return HWUI_TASK_NICE;
+        if (comm.startsWith("hwuiTask") || comm.endsWith(".raster")) return HWUI_TASK_NICE;
         return 0;
+    }
+
+    static void refreshThreadPrioritiesAsync() {
+        if (!FoldConfig.sEnabled) return;
+        try {
+            getPreWakeExecutor().execute(new Runnable() {
+                @Override
+                public void run() {
+                    elevateLauncherUiPriority(true);
+                }
+            });
+        } catch (Throwable ignored) {}
     }
 
     private static int elevateThreadNiceIfNeeded(int tid, int targetNice) {
