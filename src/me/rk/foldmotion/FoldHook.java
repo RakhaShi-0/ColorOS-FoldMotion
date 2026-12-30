@@ -5662,11 +5662,11 @@ public class FoldHook implements IXposedHookLoadPackage {
                                 if (obj instanceof SurfaceControl) trackColdThumbSc((SurfaceControl) obj);
                             } catch (Throwable ignored) {}
                         }
-                        if (!wasWarmPrepared && (sColdPreStartPrepared
-                                || ("com.android.contacts".equals(sPreStartPkg)
-                                    && FoldConfig.sEnabled && FoldConfig.sInstantLaunch
-                                    && !sPreStartIsWidget && !sColdPreStartActive
-                                    && (SystemClock.uptimeMillis() - sPreStartCaptureMs) < 1200L))) {
+                        boolean isPhoneNativePreStart = "com.android.contacts".equals(sPreStartPkg)
+                                && FoldConfig.sEnabled && FoldConfig.sInstantLaunch
+                                && !sPreStartIsWidget && !sColdPreStartActive
+                                && (SystemClock.uptimeMillis() - sPreStartCaptureMs) < 1200L;
+                        if ((!wasWarmPrepared && sColdPreStartPrepared) || isPhoneNativePreStart) {
                             promoteColdThumbActive();
                         }
                     }
