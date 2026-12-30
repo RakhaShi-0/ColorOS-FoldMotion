@@ -32,7 +32,7 @@ public class SettingsActivity extends Activity {
     private boolean mDark;
     private float mDensity;
 
-    private static final String VERSION_NAME = "1.0.5";
+    private static final String VERSION_NAME = "1.0.6";
     private static final String REPO_API =
             "https://api.github.com/repos/RakhaShi-0/ColorOS-FoldMotion/releases/latest";
     private static final String REPO_RELEASES =
