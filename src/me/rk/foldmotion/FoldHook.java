@@ -2389,7 +2389,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                         boolean dragActive = sBreakOpenActive || sMotionPauseActive || TL_IN_TASK_SIM.get();
                         if (FoldConfig.sHotParallelFix && !st.isIconSurface && st.dir >= 0f
                                 && !st.inNavpillSession && !dragActive
-                                && rSx >= 0.9992f) {
+                                && (rSx >= 0.945f || p >= endCornerP)) {
                             override = true;
                             outR = 0f;
                             if (param.args.length >= 2 && param.args[1] instanceof Float) {
@@ -3671,12 +3671,11 @@ public class FoldHook implements IXposedHookLoadPackage {
             protected void beforeHookedMethod(MethodHookParam param) {
                 if (!FoldConfig.sEnabled) return;
                 float rate = FoldConfig.sAnimRate;
-                if (rate < 0.99f && sOpenTailIsOpen && sOpenTailSx >= 0.88f
+                if (rate < 0.99f && sOpenTailIsOpen && sOpenTailSx >= 0.950f
                         && (sCloseSessionStartNs == 0L || sLastOpenStartNs > sCloseSessionStartNs)
                         && (System.nanoTime() - sOpenTailNs) < 450_000_000L) {
-                    float t = Math.max(0f, Math.min(1f, (sOpenTailSx - 0.88f) / 0.105f));
-                    float smooth = t * t * t * (t * (t * 6f - 15f) + 10f);
-                    rate = rate + (1.95f - rate) * smooth;
+                    float t = Math.max(0f, Math.min(1f, (sOpenTailSx - 0.950f) / 0.042f));
+                    rate = rate + (1.35f - rate) * (t * t);
                 }
                 if (Math.abs(rate - 1.0f) < 0.01f) {
                     if (!sSpringClockEverScaled) return;
@@ -4099,7 +4098,7 @@ public class FoldHook implements IXposedHookLoadPackage {
             if (needWarp && sWarpSupported) {
                 invokeSetWarpEffectFromProps(props, sc, false, IDENTITY_WARP_24);
             }
-            if (FoldConfig.sHotParallelFix && !st.isIconSurface && wasOpen && lastSx >= 0.9992f) {
+            if (FoldConfig.sHotParallelFix && !st.isIconSurface && wasOpen && lastSx >= 0.86f) {
                 invokeSetCornerRadiusFromProps(props, sc, 0f);
             }
         }
