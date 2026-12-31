@@ -285,6 +285,20 @@ public class FoldHook implements IXposedHookLoadPackage {
     private static volatile long sWinVisibleStartNs = 0L;
     private static volatile float sLastOpenSx = 0f;
     private static volatile long sLastOpenSxNs = 0L;
+    private static volatile float sOpenTailSx = 0f;
+    private static volatile long sOpenTailNs = 0L;
+    private static volatile boolean sOpenTailIsOpen = false;
+    private static volatile boolean sIconClosingDown = false;
+    private static final float CLOSE_CORNER_FALLBACK_RATIO = 0.250f;
+    private static final Runnable sForceFinishCloseRunnable = new Runnable() {
+        @Override
+        public void run() {
+            sCloseTailSkipPosted = false;
+            forceFinishActiveCloseNow();
+        }
+    };
+    private static volatile float sIconCloseCornerR = -1f;
+    private static volatile long sIconCloseCornerNs = 0L;
     private static volatile SurfaceControl sWinFadeSc = null;
     private static volatile float sWinLastAlpha = 0f;
     private static volatile long sWinAlphaSetNs = 0L;
@@ -422,6 +436,7 @@ public class FoldHook implements IXposedHookLoadPackage {
     private static volatile long sLastIconCaptureNs = 0L;
     private static volatile float sSysIconCornerRatio = 0f;
     private static volatile float sSysIconCornerWeight = 0.95f;
+    private static volatile boolean sSpringClockEverScaled = false;
     private static volatile long sSysIconConfigMs = 0L;
     private static final ThreadLocal<Boolean> TL_IN_CORNER_HOOK = new ThreadLocal<Boolean>() {
         @Override protected Boolean initialValue() { return Boolean.FALSE; }
@@ -644,6 +659,8 @@ public class FoldHook implements IXposedHookLoadPackage {
     private static volatile WeakReference<Object> sActiveCloseSpringAnim = null;
     private static volatile WeakReference<Object> sActiveCloseMultiSet = null;
     private static volatile WeakReference<Object> sActiveCloseIlu = null;
+    private static volatile WeakReference<Object> sLastCloseIlu = null;
+    private static volatile long sDrawerOpenUntilNs = 0L;
     private static volatile Method mCrsaSkipToEnd = null;
     private static volatile Method mCrsaIsAppCloseType = null;
     private static volatile Method mCrsaIsReverseToOpen = null;
@@ -667,6 +684,10 @@ public class FoldHook implements IXposedHookLoadPackage {
         sClosePhysicallyLanded = false;
         sCloseObscuredStartNs = 0L;
         sCloseTailSkipPosted = false;
+        sDrawerOpenUntilNs = 0L;
+        sOpenTailIsOpen = false;
+        sOpenTailSx = 0f;
+        sOpenTailNs = 0L;
         if (springAnim != null) {
             sActiveCloseSpringAnim = new WeakReference<Object>(springAnim);
         }
@@ -674,6 +695,8 @@ public class FoldHook implements IXposedHookLoadPackage {
 
     private static void markOpenLaunchStarted() {
         sLastOpenStartNs = System.nanoTime();
+        sDrawerOpenUntilNs = 0L;
+        sLastCloseIlu = null;
         clearCloseSession();
     }
 
@@ -780,14 +803,23 @@ public class FoldHook implements IXposedHookLoadPackage {
     }
 
     private static void finishActiveCloseTailNow() {
+        finishActiveCloseInternal(true);
+    }
+
+    private static void forceFinishActiveCloseNow() {
+        finishActiveCloseInternal(false);
+    }
+
+    private static void finishActiveCloseInternal(boolean requireLanded) {
         long nowNs = System.nanoTime();
-        if (sCloseSessionStartNs == 0L || (nowNs - sCloseSessionStartNs) > 4_000_000_000L) {
-            return;
-        }
-        if (sLastOpenStartNs >= sCloseSessionStartNs) {
-            return;
-        }
-        if (!sClosePhysicallyLanded) {
+        if (requireLanded) {
+            if (sCloseSessionStartNs == 0L || (nowNs - sCloseSessionStartNs) > 12_000_000_000L) {
+                return;
+            }
+            if (sLastOpenStartNs >= sCloseSessionStartNs || !sClosePhysicallyLanded) {
+                return;
+            }
+        } else if (sCloseSessionStartNs > 0L && sLastOpenStartNs >= sCloseSessionStartNs) {
             return;
         }
         WeakReference<Object> saRef = sActiveCloseSpringAnim;
@@ -796,6 +828,11 @@ public class FoldHook implements IXposedHookLoadPackage {
         Object ms = (msRef != null) ? msRef.get() : null;
         WeakReference<Object> iluRef = sActiveCloseIlu;
         Object ilu = (iluRef != null) ? iluRef.get() : null;
+        if (ilu == null && !requireLanded) {
+            WeakReference<Object> lastRef = sLastCloseIlu;
+            ilu = (lastRef != null) ? lastRef.get() : null;
+        }
+        sLastCloseIlu = null;
 
         clearCloseSession();
 
@@ -873,6 +910,30 @@ public class FoldHook implements IXposedHookLoadPackage {
         }
     }
 
+    private static float smoothCloseLandingWeight(float p, float baseWeight) {
+        if (p <= 0.02f) return 0f;
+        if (p >= 0.14f) return baseWeight;
+        float wf = (p - 0.02f) / 0.12f;
+        return baseWeight * wf * wf * (3f - 2f * wf);
+    }
+
+    private static float computeSmoothCloseCornerR(
+            float r, float span, float baseW, float prevR, long prevNs, long nowNs, float closeTargetRatio) {
+        float targetR = Math.max(r, baseW * Math.min(0.50f, closeTargetRatio));
+        float s = Math.max(0f, Math.min(1f, (span - 0.16f) / 0.44f));
+        float u = 1f - s * s * (3f - 2f * s);
+        float wantR = r + (targetR - r) * u;
+        float outR;
+        if (prevNs == 0L || prevR < 0f || (nowNs - prevNs) > 220_000_000L) {
+            outR = wantR;
+        } else {
+            float dtMs = Math.max(1f, Math.min(80f, (nowNs - prevNs) / 1_000_000f));
+            float alpha = dtMs / (dtMs + 36f);
+            outR = prevR + (wantR - prevR) * alpha;
+        }
+        return Math.max(r, outR);
+    }
+
     private static final class SurfState {
         float prevSx;
         float dir = 1f;
@@ -905,6 +966,9 @@ public class FoldHook implements IXposedHookLoadPackage {
         boolean isWidgetTarget = false;
         float targetCloseEndSx = 0.14f;
         boolean widgetTargetFresh = false;
+        float closeCornerR = -1f;
+        float closeCornerW = -1f;
+        long closeCornerNs = 0L;
         long lastActiveDragNs = 0L;
         volatile long lastActiveEffectNs = 0L;
         volatile boolean watchdogArmed = false;
@@ -978,11 +1042,25 @@ public class FoldHook implements IXposedHookLoadPackage {
         if (st == null || (!st.isTilted && !st.isWarped)) {
             return;
         }
+        boolean needTilt = st.isTilted;
+        boolean needWarp = st.isWarped;
         long scPtr = extractScPtr(sc);
         if (scPtr != 0L && FoldMath.isLoaded()) {
             FoldMath.nativeClearSurfaceSlot(scPtr);
+            long txPtr = (tx != null) ? extractTxPtr(tx) : ((props != null) ? extractTxPtrFromProps(props) : 0L);
+            if (txPtr != 0L) {
+                int done = FoldMath.nativeApplyDirectReset(txPtr, scPtr, needTilt ? 1 : 0, needWarp ? 1 : 0);
+                if ((done & 1) != 0) {
+                    st.isTilted = false;
+                    needTilt = false;
+                }
+                if ((done & 2) != 0) {
+                    st.isWarped = false;
+                    needWarp = false;
+                }
+            }
         }
-        if (st.isTilted) {
+        if (needTilt) {
             if (sMatrix4x4Supported) {
                 Object pObj = props;
                 if (pObj == null && tx != null && mForSurface != null) {
@@ -992,7 +1070,7 @@ public class FoldHook implements IXposedHookLoadPackage {
             }
             st.isTilted = false;
         }
-        if (st.isWarped) {
+        if (needWarp) {
             if (sWarpSupported && tx != null) {
                 invokeSetWarpEffectFromTx(tx, sc, false, IDENTITY_WARP_24);
             }
@@ -1172,6 +1250,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                         weight = 0f;
                         sFivCloseRamping = false;
                     } else if (!isOpen) {
+                        weight = smoothCloseLandingWeight(p, weight);
                         if (!sFivCloseRamping && (nowNs - sLastFlatHoldNs) < 450_000_000L && p > 0.12f) {
                             sFivCloseRamping = true;
                             sFivCloseStartNs = nowNs;
@@ -1482,6 +1561,33 @@ public class FoldHook implements IXposedHookLoadPackage {
                         }
 
                         boolean isOpen = (fIconIsOpen == null) || fIconIsOpen.getBoolean(param.thisObject);
+                        if (!isOpen) {
+                            long curNs = System.nanoTime();
+                            WeakReference<Object> lastRef = sLastCloseIlu;
+                            if (lastRef == null || lastRef.get() != param.thisObject) {
+                                sLastCloseIlu = new WeakReference<Object>(param.thisObject);
+                            }
+                            if (sCloseSessionStartNs > 0L && sLastOpenStartNs < sCloseSessionStartNs) {
+                                WeakReference<Object> prevIluRef = sActiveCloseIlu;
+                                if (prevIluRef == null || prevIluRef.get() != param.thisObject) {
+                                    sActiveCloseIlu = sLastCloseIlu;
+                                }
+                            }
+                            boolean drawerActive = Math.abs(drawerYOffset) > 2f || curNs < sDrawerOpenUntilNs;
+                            boolean noNewOpen = sLastOpenStartNs <= 0L || (curNs - sLastOpenStartNs) > 250_000_000L;
+                            if (drawerActive && noNewOpen) {
+                                props = applyIconAlphaDirectOrProps(txPtr, scPtr, tx, props, sc, 0f);
+                                resetIconLayerEffectsIfNeeded(tx, props, sc);
+                                if (!sCloseTailSkipPosted) {
+                                    sCloseTailSkipPosted = true;
+                                    Handler h = getMainHandler();
+                                    if (h != null) {
+                                        h.post(sForceFinishCloseRunnable);
+                                    }
+                                }
+                                return;
+                            }
+                        }
 
                         float sw = sScreenW;
                         float sh = sScreenH;
@@ -1622,7 +1728,17 @@ public class FoldHook implements IXposedHookLoadPackage {
                         }
 
                         float weight = 1.0f;
+                        if (freshIconSession || isOpen) {
+                            sIconClosingDown = false;
+                            sIconCloseCornerR = -1f;
+                            sIconCloseCornerNs = 0L;
+                        } else if (p > 0.32f) {
+                            sIconClosingDown = true;
+                        }
                         if (!isOpen) {
+                            if (sIconClosingDown) {
+                                weight = smoothCloseLandingWeight(p, weight);
+                            }
                             if (largeWidgetLayer && p < 0.22f) {
                                 float wf = p / 0.22f;
                                 weight *= wf * wf * (3f - 2f * wf);
@@ -1886,26 +2002,6 @@ public class FoldHook implements IXposedHookLoadPackage {
                                         props = applyIconMatrixPosDirectOrProps(
                                                 txPtr, scPtr, tx, props, sc,
                                                 targetSx, 0f, 0f, targetSy, px, py, mv);
-                                    }
-                                }
-                            } else if (!isOpen && FoldConfig.sIconSync && !largeWidgetLayer
-                                    && curRect.width() > 1f && fIconLayerMatrix != null) {
-                                float mCloseT = Math.max(0f, Math.min(1f, (p - 0.18f) / 0.16f));
-                                float closeMargin = 1.0f - 0.045f * mCloseT * mCloseT * (3f - 2f * mCloseT);
-                                if (closeMargin < 0.9995f && (p < 0.44f || closeWinFading)) {
-                                    Object matObj = fIconLayerMatrix.get(param.thisObject);
-                                    if (matObj instanceof Matrix) {
-                                        float[] mv = TL_M9.get();
-                                        ((Matrix) matObj).getValues(mv);
-                                        if (Math.abs(mv[1]) < 0.002f && Math.abs(mv[3]) < 0.002f && mv[0] > 0.01f) {
-                                            float nSx = mv[0] * closeMargin;
-                                            float nSy = mv[4] * closeMargin;
-                                            float px = effCx + (mv[2] - effCx) * closeMargin;
-                                            float py = effCy + (mv[5] - effCy) * closeMargin;
-                                            props = applyIconMatrixPosDirectOrProps(
-                                                    txPtr, scPtr, tx, props, sc,
-                                                    nSx, 0f, 0f, nSy, px, py, mv);
-                                        }
                                     }
                                 }
                             }
@@ -2230,6 +2326,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                     float r = ((Float) param.args[0]).floatValue();
                     if (TL_IN_ICON_UPDATER.get()) {
                         int iw = sLastIconCropW;
+                        long icNow = System.nanoTime();
                         if (iw > 16 && sCurIconSpanForCorner <= 0.28f && r > 1.0f) {
                             sLastIconCornerRatio = Math.max(0.04f, Math.min(0.50f, r / iw));
                             if (param.args.length >= 2 && param.args[1] instanceof Float) {
@@ -2238,9 +2335,20 @@ public class FoldHook implements IXposedHookLoadPackage {
                             if (param.args.length >= 3 && param.args[2] instanceof Integer) {
                                 sLastIconCornerVersion = ((Integer) param.args[2]).intValue();
                             }
+                            sLastIconCornerNs = icNow;
+                            sLastIconCaptureNs = icNow;
                         }
-                        sLastIconCornerNs = System.nanoTime();
-                        sLastIconCaptureNs = sLastIconCornerNs;
+                        if (sIconClosingDown && iw > 16 && r > 1.0f && sCurIconSpanForCorner < 0.70f) {
+                            float closeTargetRatio = Math.max(CLOSE_CORNER_FALLBACK_RATIO, sSysIconCornerRatio);
+                            float outIconR = computeSmoothCloseCornerR(
+                                    r, sCurIconSpanForCorner, iw,
+                                    sIconCloseCornerR, sIconCloseCornerNs, icNow, closeTargetRatio);
+                            sIconCloseCornerR = outIconR;
+                            sIconCloseCornerNs = icNow;
+                            if (outIconR - r > 0.25f) {
+                                param.args[0] = Float.valueOf(outIconR);
+                            }
+                        }
                         return;
                     }
                     if (fMSurface == null) return;
@@ -2278,7 +2386,10 @@ public class FoldHook implements IXposedHookLoadPackage {
                                 ? sLastOpenSx : st.prevSx;
                         float p = Math.max(0f, Math.min(1f, (rSx - 0.14f) / 0.852f));
                         float endCornerP = Math.max(0.75f, FoldConfig.sOpenEndP);
-                        if (FoldConfig.sHotParallelFix && st.dir >= 0f && (rSx >= 0.945f || p >= endCornerP)) {
+                        boolean dragActive = sBreakOpenActive || sMotionPauseActive || TL_IN_TASK_SIM.get();
+                        if (FoldConfig.sHotParallelFix && !st.isIconSurface && st.dir >= 0f
+                                && !st.inNavpillSession && !dragActive
+                                && rSx >= 0.9992f) {
                             override = true;
                             outR = 0f;
                             if (param.args.length >= 2 && param.args[1] instanceof Float) {
@@ -2293,9 +2404,10 @@ public class FoldHook implements IXposedHookLoadPackage {
                                 outVer = 0;
                                 overrideVer = true;
                             }
-                        } else if (FoldConfig.sIconSync && !st.isIconSurface && !st.suppressThisTransition
+                        } else if (FoldConfig.sIconSync && !st.isIconSurface && st.dir >= 0f
+                                && !st.suppressThisTransition
                                 && !st.targetCrossOrientation && !st.isWidgetTarget
-                                && !isActiveWidgetSession(st.dir >= 0f, nowNs)
+                                && !isActiveWidgetSession(true, nowNs)
                                 && !st.inNavpillSession && !st.isFloatingDrop && !inFloat && !sZoomWindowPending
                                 && ((Math.abs(st.targetRotChange) & 1) == 0)
                                 && rSx > 0.08f && p < endCornerP) {
@@ -2314,6 +2426,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                             float w0 = (param.args.length >= 2 && param.args[1] instanceof Float)
                                     ? ((Float) param.args[1]).floatValue()
                                     : 0.60f;
+                            targetW = Math.max(w0, targetW);
                             float u;
                             float uW;
                             if (FoldMath.isLoaded()) {
@@ -2330,7 +2443,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                                     overrideWeight = true;
                                 } else if (override && mPropsSetCorner3 != null) {
                                     outW = c3[1];
-                                    outVer = freshCorner ? sLastIconCornerVersion : 1;
+                                    outVer = Math.max(1, freshCorner ? sLastIconCornerVersion : 1);
                                     upgradeTo3Arg = true;
                                 }
                             } else {
@@ -2347,13 +2460,60 @@ public class FoldHook implements IXposedHookLoadPackage {
                                     overrideWeight = true;
                                 } else if (override && mPropsSetCorner3 != null) {
                                     outW = 0.60f + (targetW - 0.60f) * uW;
-                                    outVer = freshCorner ? sLastIconCornerVersion : 1;
+                                    outVer = Math.max(1, freshCorner ? sLastIconCornerVersion : 1);
                                     upgradeTo3Arg = true;
                                 }
                             }
                             if (freshCorner && u > 0.15f && param.args.length >= 3 && param.args[2] instanceof Integer) {
-                                outVer = sLastIconCornerVersion;
-                                overrideVer = true;
+                                int curVer = ((Integer) param.args[2]).intValue();
+                                if (sLastIconCornerVersion > curVer) {
+                                    outVer = sLastIconCornerVersion;
+                                    overrideVer = true;
+                                }
+                            }
+                            st.closeCornerNs = 0L;
+                            st.closeCornerR = -1f;
+                            st.closeCornerW = -1f;
+                        } else if (FoldConfig.sIconSync && !st.isIconSurface && st.dir < 0f
+                                && !st.suppressThisTransition
+                                && !st.targetCrossOrientation && !st.isWidgetTarget
+                                && !isActiveWidgetSession(false, nowNs)
+                                && !st.inNavpillSession && !dragActive
+                                && !st.isFloatingDrop && !inFloat && !sZoomWindowPending
+                                && ((Math.abs(st.targetRotChange) & 1) == 0)
+                                && rSx > 0.08f) {
+                            refreshSystemIconConfig(null);
+                            float minDim = Math.min(sScreenW, sScreenH);
+                            float baseW = (st.lastCropW > minDim * 0.10f && st.lastCropH > minDim * 0.10f)
+                                    ? Math.min(st.lastCropW, st.lastCropH)
+                                    : minDim;
+                            float closeTargetRatio = (freshCorner && sLastIconCornerRatio > 0.21f)
+                                    ? sLastIconCornerRatio
+                                    : Math.max(CLOSE_CORNER_FALLBACK_RATIO, sSysIconCornerRatio);
+                            float w0 = (param.args.length >= 2 && param.args[1] instanceof Float)
+                                    ? ((Float) param.args[1]).floatValue()
+                                    : -1f;
+                            float newR = computeSmoothCloseCornerR(
+                                    r, rSx, baseW, st.closeCornerR, st.closeCornerNs, nowNs, closeTargetRatio);
+                            if (w0 >= 0f) {
+                                if (st.closeCornerNs == 0L || st.closeCornerW < 0f
+                                        || (nowNs - st.closeCornerNs) > 220_000_000L) {
+                                    st.closeCornerW = w0;
+                                } else {
+                                    float dtMs = Math.max(1f, Math.min(80f, (nowNs - st.closeCornerNs) / 1_000_000f));
+                                    st.closeCornerW += (w0 - st.closeCornerW) * (dtMs / (dtMs + 36f));
+                                }
+                            }
+                            st.closeCornerR = newR;
+                            st.closeCornerNs = nowNs;
+                            if (newR - r > 0.25f) {
+                                outR = newR;
+                                override = true;
+                            }
+                            if (w0 >= 0f && st.closeCornerW >= 0f
+                                    && Math.abs(st.closeCornerW - w0) > 0.005f) {
+                                outW = st.closeCornerW;
+                                overrideWeight = true;
                             }
                         }
                     }
@@ -2523,7 +2683,7 @@ public class FoldHook implements IXposedHookLoadPackage {
             LaunchLatencyBooster.install(cl);
             ParallelLaunchUnlocker.install(cl);
 
-            XposedBridge.log(TAG + ": Hooked v1.0.6 SmoothCore + RustFrame"
+            XposedBridge.log(TAG + ": Hooked v1.0.7 SmoothCore + RustFrame"
                     + (fMSurface == null ? " [WARN: mSurface=null]" : ""));
             Handler h = getMainHandler();
             if (h != null) {
@@ -3511,8 +3671,17 @@ public class FoldHook implements IXposedHookLoadPackage {
             protected void beforeHookedMethod(MethodHookParam param) {
                 if (!FoldConfig.sEnabled) return;
                 float rate = FoldConfig.sAnimRate;
+                if (rate < 0.99f && sOpenTailIsOpen && sOpenTailSx >= 0.88f
+                        && (sCloseSessionStartNs == 0L || sLastOpenStartNs > sCloseSessionStartNs)
+                        && (System.nanoTime() - sOpenTailNs) < 450_000_000L) {
+                    float t = Math.max(0f, Math.min(1f, (sOpenTailSx - 0.88f) / 0.105f));
+                    float smooth = t * t * t * (t * (t * 6f - 15f) + 10f);
+                    rate = rate + (1.95f - rate) * smooth;
+                }
                 if (Math.abs(rate - 1.0f) < 0.01f) {
-                    return;
+                    if (!sSpringClockEverScaled) return;
+                } else {
+                    sSpringClockEverScaled = true;
                 }
                 initRuntimeOnce();
                 if (param.args == null || param.args.length < 1 || !(param.args[0] instanceof Long)) return;
@@ -3784,36 +3953,66 @@ public class FoldHook implements IXposedHookLoadPackage {
 
         try {
             Class<?> smCls = cl.loadClass("com.android.launcher3.statemanager.StateManager");
-            final Object[] normalHolder = new Object[2]; // [0]=resolved, [1]=NORMAL
+            final Object[] stateHolder = new Object[3]; // [0]=resolved, [1]=NORMAL, [2]=ALL_APPS
             XC_MethodHook stateChangeHook = new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (sCloseSessionStartNs == 0L) return;
-                    if (param.args != null && param.args.length >= 1 && param.args[0] != null) {
-                        Object stObj = param.args[0];
-                        if (normalHolder[0] == null) {
-                            normalHolder[0] = Boolean.TRUE;
-                            try {
-                                Class<?> lsCls = cl.loadClass("com.android.launcher3.LauncherState");
-                                normalHolder[1] = lsCls.getField("NORMAL").get(null);
-                            } catch (Throwable ignored) {}
-                        }
-                        Object normalStateObj = normalHolder[1];
-                        if (normalStateObj != null) {
-                            if (stObj != normalStateObj) {
-                                handleCloseObscuredOrFinish();
-                            }
-                        } else {
-                            String stName = stObj.toString() + "|" + stObj.getClass().getSimpleName();
-                            if (!stName.contains("NORMAL")) {
-                                handleCloseObscuredOrFinish();
-                            }
-                        }
+                    if (param.args == null || param.args.length < 1 || param.args[0] == null) return;
+                    Object stObj = param.args[0];
+                    if (stateHolder[0] == null) {
+                        stateHolder[0] = Boolean.TRUE;
+                        try {
+                            Class<?> lsCls = cl.loadClass("com.android.launcher3.LauncherState");
+                            stateHolder[1] = lsCls.getField("NORMAL").get(null);
+                            stateHolder[2] = lsCls.getField("ALL_APPS").get(null);
+                        } catch (Throwable ignored) {}
+                    }
+                    Object normalStateObj = stateHolder[1];
+                    Object allAppsStateObj = stateHolder[2];
+                    String stFallback = (normalStateObj == null || allAppsStateObj == null)
+                            ? (stObj.toString() + "|" + stObj.getClass().getSimpleName())
+                            : null;
+                    boolean isNormal = (normalStateObj != null)
+                            ? (stObj == normalStateObj)
+                            : stFallback.contains("NORMAL");
+                    boolean isAllApps = (allAppsStateObj != null)
+                            ? (stObj == allAppsStateObj)
+                            : stFallback.contains("ALL_APPS");
+                    if (isAllApps) {
+                        sDrawerOpenUntilNs = System.nanoTime() + 800_000_000L;
+                        forceFinishActiveCloseNow();
+                    } else if (isNormal) {
+                        sDrawerOpenUntilNs = 0L;
+                    } else if (sCloseSessionStartNs != 0L) {
+                        handleCloseObscuredOrFinish();
                     }
                 }
             };
             XposedBridge.hookAllMethods(smCls, "goToState", stateChangeHook);
             XposedBridge.hookAllMethods(smCls, "goToStateAnimated", stateChangeHook);
+            XposedBridge.hookAllMethods(smCls, "onStateTransitionStart", stateChangeHook);
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> allAppsCls = cl.loadClass("com.android.launcher3.allapps.OplusLauncherAllAppsContainerView");
+            XposedBridge.hookAllMethods(allAppsCls, "setVisibility", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args == null || param.args.length < 1 || !(param.args[0] instanceof Integer)) return;
+                    int vis = ((Integer) param.args[0]).intValue();
+                    if (vis == 0 /* View.VISIBLE */) {
+                        long nowNs = System.nanoTime();
+                        boolean recentClose = (sCloseSessionStartNs > 0L && sLastOpenStartNs < sCloseSessionStartNs)
+                                || (sLastCloseIlu != null && (sLastOpenStartNs <= 0L || (nowNs - sLastOpenStartNs) > 250_000_000L));
+                        if (recentClose) {
+                            sDrawerOpenUntilNs = nowNs + 800_000_000L;
+                            forceFinishActiveCloseNow();
+                        }
+                    } else {
+                        sDrawerOpenUntilNs = 0L;
+                    }
+                }
+            });
         } catch (Throwable ignored) {}
 
         XC_MethodHook wsDragHook = new XC_MethodHook() {
@@ -3871,29 +4070,36 @@ public class FoldHook implements IXposedHookLoadPackage {
         boolean wasActive = false;
         boolean wasOpen = true;
         float lastSx = 0f;
+        boolean needTilt = false;
+        boolean needWarp = false;
         synchronized (st) {
             wasActive = st.isTilted || st.isWarped;
             wasOpen = st.dir >= 0f;
             lastSx = st.prevSx;
-            if (st.isTilted) {
-                st.isTilted = false;
-                if (sMatrix4x4Supported && mSetMatrix4x4 != null) {
-                    invokeSetMatrix4x4(props, IDENTITY_16);
-                }
-            }
-            if (st.isWarped) {
-                st.isWarped = false;
-                if (sWarpSupported) {
-                    invokeSetWarpEffectFromProps(props, sc, false, IDENTITY_WARP_24);
-                }
-            }
+            needTilt = st.isTilted;
+            needWarp = st.isWarped;
+            st.isTilted = false;
+            st.isWarped = false;
         }
         if (wasActive) {
             long scPtr = extractScPtr(sc);
             if (scPtr != 0L && FoldMath.isLoaded()) {
                 FoldMath.nativeClearSurfaceSlot(scPtr);
+                long txPtr = (props != null) ? extractTxPtrFromProps(props) : 0L;
+                if (txPtr != 0L) {
+                    int done = FoldMath.nativeApplyDirectReset(
+                            txPtr, scPtr, needTilt ? 1 : 0, needWarp ? 1 : 0);
+                    if ((done & 1) != 0) needTilt = false;
+                    if ((done & 2) != 0) needWarp = false;
+                }
             }
-            if (FoldConfig.sHotParallelFix && wasOpen && lastSx >= 0.86f) {
+            if (needTilt && sMatrix4x4Supported && mSetMatrix4x4 != null && props != null) {
+                invokeSetMatrix4x4(props, IDENTITY_16);
+            }
+            if (needWarp && sWarpSupported) {
+                invokeSetWarpEffectFromProps(props, sc, false, IDENTITY_WARP_24);
+            }
+            if (FoldConfig.sHotParallelFix && !st.isIconSurface && wasOpen && lastSx >= 0.9992f) {
                 invokeSetCornerRadiusFromProps(props, sc, 0f);
             }
         }
@@ -4037,8 +4243,20 @@ public class FoldHook implements IXposedHookLoadPackage {
 
         if (sx <= 0.08f || sx >= 0.988f || sy <= 0.08f || sy >= 0.988f
                 || Math.abs(skx) > 0.002f || Math.abs(sky) > 0.002f) {
+            boolean openSettledFullscreen = !st.isIconSurface && st.dir >= 0f && sx >= 0.988f && sy >= 0.988f
+                    && !inTaskSim && !sBreakOpenActive && !sMotionPauseActive
+                    && Math.abs(skx) <= 0.002f && Math.abs(sky) <= 0.002f;
+            if (openSettledFullscreen) {
+                long settleNs = System.nanoTime();
+                sOpenTailIsOpen = true;
+                sOpenTailSx = sx;
+                sOpenTailNs = settleNs;
+            }
             st.prevSx = sx;
             resetSurfaceProps(st, props, sc);
+            if (openSettledFullscreen && FoldConfig.sHotParallelFix && !st.inNavpillSession) {
+                invokeSetCornerRadiusFromProps(props, sc, 0f);
+            }
             clearOpenWinFadeIfMatch(sc);
             long scPtr = extractScPtr(sc);
             if (scPtr != 0L && FoldMath.isLoaded()) {
@@ -4066,6 +4284,9 @@ public class FoldHook implements IXposedHookLoadPackage {
             st.minSx = 1f;
             st.seenFirstFrame = false;
             st.metaSeeded = false;
+            st.closeCornerR = -1f;
+            st.closeCornerW = -1f;
+            st.closeCornerNs = 0L;
             st.targetCrossOrientation = false;
             if (!st.widgetTargetFresh) {
                 st.isWidgetTarget = false;
@@ -4321,11 +4542,18 @@ public class FoldHook implements IXposedHookLoadPackage {
                     }
                 }
             } else {
-                if (delta > 0.0005f) st.dir = 1f;
+                if (delta > 0.0005f && (st.dir >= 0f || sx >= 0.30f || delta > 0.015f)) st.dir = 1f;
                 else if (delta < -0.0005f) st.dir = -1f;
             }
 
             isOpen = (st.dir >= 0f);
+            if (!st.isIconSurface && !inTaskSim && !inFloat && !st.inNavpillSession) {
+                sOpenTailIsOpen = isOpen;
+                if (isOpen) {
+                    sOpenTailSx = sx;
+                    sOpenTailNs = nowNs;
+                }
+            }
             if (isWidgetTarget || (!st.isIconSurface && isActiveWidgetSession(isOpen, nowNs))) {
                 resetSurfaceProps(st, props, sc);
                 st.curWeight = 0f;
@@ -4339,6 +4567,9 @@ public class FoldHook implements IXposedHookLoadPackage {
             float targetWeight = 0f;
             if (p > 0.002f && p < maxActiveP && holdWeight > 0.01f) {
                 targetWeight = st.inNavpillSession ? (0.78f * holdWeight) : 1.0f;
+                if (!isOpen && !inDragSession && !st.inNavpillSession) {
+                    targetWeight = smoothCloseLandingWeight(p, targetWeight);
+                }
             }
             if (inDragSession && !st.inNavpillSession && st.dir > 0f) {
                 targetWeight = 0f;
@@ -5356,7 +5587,10 @@ public class FoldHook implements IXposedHookLoadPackage {
                 XposedBridge.hookAllMethods(rthCls, "applySurfaceParams", new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        if (!sColdPreStartActive || !sRthMirrorOk || mGetThumbSc == null || mForSurface == null) {
+                        boolean coldActive = sColdPreStartActive;
+                        boolean phonePending = !coldActive && isPhonePreStartPending();
+                        if ((!coldActive && !phonePending) || !sRthMirrorOk
+                                || mGetThumbSc == null || mForSurface == null) {
                             return;
                         }
                         if (sColdThumbAttachedSc != null && sColdThumbAttachedSc.isValid()) {
@@ -5388,6 +5622,9 @@ public class FoldHook implements IXposedHookLoadPackage {
                                     sColdShowDirectParent = taskLeash;
                                 }
                                 if (animLeash != null && attachColdThumbToParent(stObj, thumbSc, animLeash)) {
+                                    if (!sColdPreStartActive && phonePending) {
+                                        promoteColdThumbActive();
+                                    }
                                     sColdThumbAttachedSc = thumbSc;
                                     SurfState stParent = getOrCreateSurfState(animLeash, 0.14f, 1f, true);
                                     if (stParent != null) {
@@ -5400,6 +5637,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                                     return;
                                 }
                             }
+                            if (!sColdPreStartActive) return;
 
                             // Fallback: lockstep mirror + full FoldMotion warp/tilt directly on thumbSc until animLeash exists
                             mRthUpdateCrop.invoke(param.thisObject, tp, (RectF) rectObj);
@@ -5697,11 +5935,7 @@ public class FoldHook implements IXposedHookLoadPackage {
                                 if (obj instanceof SurfaceControl) trackColdThumbSc((SurfaceControl) obj);
                             } catch (Throwable ignored) {}
                         }
-                        boolean isPhoneNativePreStart = ("com.android.contacts".equals(sPreStartPkg)
-                                || "com.google.android.dialer".equals(sPreStartPkg))
-                                && FoldConfig.sEnabled && FoldConfig.sInstantLaunch
-                                && !sPreStartIsWidget && !sColdPreStartActive
-                                && (SystemClock.uptimeMillis() - sPreStartCaptureMs) < 1200L;
+                        boolean isPhoneNativePreStart = isPhonePreStartPending();
                         if ((!wasWarmPrepared && sColdPreStartPrepared) || isPhoneNativePreStart) {
                             promoteColdThumbActive();
                         }
@@ -6362,6 +6596,14 @@ public class FoldHook implements IXposedHookLoadPackage {
             sSplashIconBmpCache.put(pkg, bmp);
         }
         return bmp;
+    }
+
+    private static boolean isPhonePreStartPending() {
+        return ("com.android.contacts".equals(sPreStartPkg)
+                || "com.google.android.dialer".equals(sPreStartPkg))
+                && FoldConfig.sEnabled && FoldConfig.sInstantLaunch
+                && !sPreStartIsWidget && !sColdPreStartActive
+                && (SystemClock.uptimeMillis() - sPreStartCaptureMs) < 1200L;
     }
 
     private static void promoteColdThumbActive() {

@@ -155,6 +155,9 @@ public final class FoldMath {
     public static native int nativeApplyDirectCrop(
             long txPtr, long scPtr, int l, int t, int r, int b);
 
+    public static native int nativeApplyDirectReset(
+            long txPtr, long scPtr, int resetTilt, int resetWarp);
+
     public static native int nativeQueryIconSync(
             long iconScPtr, float iconCx, float iconCy, float normSpan,
             int isOpen, long nowNs, long[] outLongs4, float[] outFloats4);

@@ -74,12 +74,13 @@ fn eval_bell(p: f32, is_open: bool, open_end_p: f32, uncurl_speed: f32) -> f32 {
     } else {
         // CLOSE / BACK-TO-HOME:
         // - Smooth C1 entry from p=0.985
-        // - Uncurls flat cleanly by p=0.085 before handing off to the landing icon
-        let u = ((pc - 0.085) / 0.900).clamp(0.0, 1.0);
+        // - Uncurls gradually after window despawn (~p=0.24) all the way down to p=0.020
+        //   so the closing icon glides naturally from tilted/warped to upright on landing.
+        let u = ((pc - 0.020) / 0.965).clamp(0.0, 1.0);
         if u <= 0.0 || u >= 1.0 {
             0.0
         } else {
-            let peak = 0.36;
+            let peak = 0.30;
             if u < peak {
                 let k = u / peak;
                 0.5 * (1.0 - (k * std::f32::consts::PI).cos())
@@ -1550,6 +1551,33 @@ pub fn direct_apply_crop(tx_ptr: i64, sc_ptr: i64, l: i32, t: i32, r: i32, b: i3
     }
 }
 
+pub fn direct_apply_reset(tx_ptr: i64, sc_ptr: i64, reset_tilt: bool, reset_warp: bool) -> i32 {
+    if tx_ptr == 0 || sc_ptr == 0 || (!reset_tilt && !reset_warp) {
+        return 0;
+    }
+    let api = init_native_gui_api();
+    let tx = tx_ptr as usize as *mut c_void;
+    let mut done = 0i32;
+    unsafe {
+        let _ = with_acquired_sc(api, sc_ptr, |sp| {
+            if reset_tilt {
+                if let Some(fm) = api.gui_set_m4x4 {
+                    let _ = fm(tx, sp, &IDENTITY_16);
+                    done |= 1;
+                }
+            }
+            if reset_warp {
+                if let Some(fw) = api.gui_set_warp {
+                    let w = WarpEffect::default();
+                    let _ = fw(tx, sp, &w);
+                    done |= 2;
+                }
+            }
+        });
+    }
+    done
+}
+
 fn with_pooled_tx<F: FnOnce(&NativeGuiApi, *mut c_void)>(f: F) -> i32 {
     let api = init_native_gui_api();
     if (api.caps & CAP_TX_POOL) == 0 {
@@ -2170,11 +2198,12 @@ impl SpringClockSlab {
     }
 
     pub fn step(&mut self, anim_id: i32, real_ms: i64, anim_rate: f32) -> i64 {
-        if real_ms == 0 || (anim_rate - 1.0).abs() < 0.01 {
+        if real_ms == 0 {
             return real_ms;
         }
+        let is_unity = (anim_rate - 1.0).abs() < 0.01;
+        let rate = if is_unity { 1.0f64 } else { anim_rate.clamp(0.10, 4.0) as f64 };
         self.seq = self.seq.wrapping_add(1);
-        let rate = anim_rate.clamp(0.10, 4.0) as f64;
         let mut free_idx: Option<usize> = None;
         let mut oldest_idx = 0usize;
         let mut oldest_seq = u64::MAX;
@@ -2185,6 +2214,10 @@ impl SpringClockSlab {
                 slot.touch_seq = self.seq;
                 let dt = real_ms - slot.last_real_ms;
                 if slot.last_real_ms == 0 || dt <= 0 || dt >= 2500 {
+                    if is_unity {
+                        slot.used = false;
+                        return real_ms;
+                    }
                     slot.last_real_ms = real_ms;
                     slot.virtual_ms = real_ms;
                     slot.frac_rem = 0.0;
@@ -2205,6 +2238,9 @@ impl SpringClockSlab {
                 oldest_seq = s.touch_seq;
                 oldest_idx = i;
             }
+        }
+        if is_unity {
+            return real_ms;
         }
         let target = free_idx.unwrap_or(oldest_idx);
         self.slots[target] = ClockSlot {
@@ -2472,6 +2508,18 @@ pub extern "C" fn Java_me_rk_foldmotion_FoldMath_nativeApplyDirectCrop(
 }
 
 #[no_mangle]
+pub extern "C" fn Java_me_rk_foldmotion_FoldMath_nativeApplyDirectReset(
+    _env: *mut c_void,
+    _cls: *mut c_void,
+    tx_ptr: i64,
+    sc_ptr: i64,
+    reset_tilt: i32,
+    reset_warp: i32,
+) -> i32 {
+    direct_apply_reset(tx_ptr, sc_ptr, reset_tilt != 0, reset_warp != 0)
+}
+
+#[no_mangle]
 pub extern "C" fn Java_me_rk_foldmotion_FoldMath_nativeRecordWinFade(
     _env: *mut c_void,
     _cls: *mut c_void,
@@ -2594,7 +2642,7 @@ pub extern "C" fn Java_me_rk_foldmotion_FoldMath_nativeStepSpringClock(
     real_ms: i64,
     anim_rate: f32,
 ) -> i64 {
-    if real_ms == 0 || (anim_rate - 1.0).abs() < 0.01 {
+    if real_ms == 0 {
         return real_ms;
     }
     if let Ok(mut slab) = SPRING_CLOCK_SLAB.lock() {
